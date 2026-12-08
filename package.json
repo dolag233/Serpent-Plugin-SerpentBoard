@@ -1,0 +1,25 @@
+{
+  "name": "serpent-plugin-serpentboard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Infinite moodboard, reference canvas, and review annotation plugin (.serpboard) for Serpent.",
+  "license": "MIT",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "node scripts/build.mjs --watch"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

@@ -1,0 +1,137 @@
+{
+  "manifestVersion": 1,
+  "id": "com.dolag.serpentboard",
+  "version": "0.1.0",
+  "name": "SerpentBoard",
+  "description": "Infinite moodboard & review whiteboard (.serpboard) with Serpent asset linking, video freeze-frame, drawing, and annotations.",
+  "locales": {
+    "zh-CN": {
+      "name": "Serpent画板",
+      "description": "支持图片视频、自由绘制、批注与资源库联动的无限参考画板（.serpboard）。"
+    },
+    "en": {
+      "name": "SerpentBoard",
+      "description": "Infinite moodboard & review whiteboard (.serpboard) with Serpent asset linking, video freeze-frame, drawing, and annotations."
+    }
+  },
+  "author": "Dolag",
+  "license": "MIT",
+  "repository": "https://github.com/dolag233/Serpent-Plugin-SerpentBoard",
+  "engines": {
+    "serpent": ">=0.3.0 <1.0.0",
+    "pluginApi": 1
+  },
+  "runtime": {
+    "mode": "unrestricted",
+    "entry": "entry/main.js",
+    "instanceScope": "library"
+  },
+  "permissions": [
+    "library.read",
+    "asset.read",
+    "content.read",
+    "content.write",
+    "metadata.read",
+    "metadata.write",
+    "tag.read",
+    "tag.write",
+    "folder.read",
+    "collection.read",
+    "file.import",
+    "clipboard.read",
+    "storage.read",
+    "storage.write",
+    "data.files",
+    "ui.workspace",
+    "ui.notify",
+    "thumbnail.provider"
+  ],
+  "contributes": {
+    "commands": [
+      { "id": "board.list", "title": "List SerpentBoard files" },
+      { "id": "board.create", "title": "Create SerpentBoard file" },
+      { "id": "board.load", "title": "Load SerpentBoard file" },
+      { "id": "board.save", "title": "Save SerpentBoard file" },
+      { "id": "board.paste-clipboard", "title": "Read copied Serpent assets for board" },
+      { "id": "board.embed-to-library", "title": "Save embedded attachment to Serpent library" },
+      { "id": "board.export-to-library", "title": "Import exported board image into Serpent library" },
+      { "id": "board.search-assets", "title": "Search library assets from board" },
+      { "id": "board.list-folders", "title": "List library folders" },
+      { "id": "board.list-collections", "title": "List library collections" },
+      { "id": "board.list-tags", "title": "List library tags" },
+      { "id": "board.get-asset-meta", "title": "Read linked asset metadata" },
+      { "id": "board.update-asset-meta", "title": "Update linked asset rating or tags" },
+      { "id": "board.reveal-asset", "title": "Reveal or open asset in Serpent" },
+      { "id": "board.get-settings", "title": "Read SerpentBoard plugin settings" }
+    ],
+    "menus": {},
+    "toolbar": [],
+    "inspector": [],
+    "viewerActions": [],
+    "shortcuts": [],
+    "views": [
+      {
+        "id": "serpentboard-sidebar",
+        "title": "SerpentBoard",
+        "titleLocales": {
+          "zh-CN": "Serpent画板",
+          "en": "SerpentBoard"
+        },
+        "location": "sidebar",
+        "entry": "entry/ui/index.html"
+      },
+      {
+        "id": "serpentboard-viewer",
+        "title": "SerpentBoard",
+        "titleLocales": {
+          "zh-CN": "Serpent画板",
+          "en": "SerpentBoard"
+        },
+        "location": "format-viewer",
+        "entry": "entry/ui/index.html",
+        "extensions": [".serpboard"]
+      }
+    ],
+    "settings": [
+      {
+        "id": "show-grid",
+        "title": "默认显示画布点阵网格 / Show canvas dot grid",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "id": "snap-to-guides",
+        "title": "默认启用智能对齐参考线 / Enable smart alignment guides",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "id": "auto-save-interval-ms",
+        "title": "自动保存间隔 / Auto-save interval",
+        "type": "select",
+        "default": "0",
+        "options": [
+          { "value": "0", "label": "关闭 / Off" },
+          { "value": "2000", "label": "2 秒 / 2 seconds" },
+          { "value": "5000", "label": "5 秒 / 5 seconds" }
+        ]
+      },
+      {
+        "id": "paste-external-as-library-asset",
+        "title": "外部拖入或粘贴图片/视频时自动导入资源库 / Auto-import external pasted/dropped media",
+        "type": "boolean",
+        "default": false
+      }
+    ],
+    "hooks": [],
+    "jobs": [],
+    "providers": [
+      {
+        "id": "serpboard-thumbnail",
+        "kind": "thumbnail",
+        "extensions": [".serpboard"]
+      }
+    ],
+    "themes": []
+  }
+}
