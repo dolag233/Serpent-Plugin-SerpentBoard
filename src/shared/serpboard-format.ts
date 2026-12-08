@@ -145,6 +145,8 @@ export interface StrokeBoardItem extends BaseBoardItem {
   color: string;
   strokeWidth: number;
   opacity: number;
+  /** Straight polyline segments (`M`/`L`) instead of quadratic curve smoothing. */
+  linear?: boolean;
 }
 
 export type LineEndStyle = 'none' | 'arrow' | 'dot' | 'diamond';

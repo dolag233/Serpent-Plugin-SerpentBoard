@@ -11,6 +11,8 @@ interface LibraryDrawerProps {
   locale: Locale;
   onClose: () => void;
   onInsertAsset: (asset: AssetSummary) => void;
+  onDragAssetStart?: (asset: AssetSummary) => void;
+  onDragAssetEnd?: () => void;
 }
 
 function LibraryThumb({ asset }: { asset: AssetSummary }) {
@@ -40,7 +42,7 @@ function LibraryThumb({ asset }: { asset: AssetSummary }) {
   );
 }
 
-export function LibraryDrawer({ open, locale, onClose, onInsertAsset }: LibraryDrawerProps) {
+export function LibraryDrawer({ open, locale, onClose, onInsertAsset, onDragAssetStart, onDragAssetEnd }: LibraryDrawerProps) {
   const [query, setQuery] = useState('');
   const [folderId, setFolderId] = useState('');
   const [collectionId, setCollectionId] = useState('');
@@ -227,7 +229,9 @@ export function LibraryDrawer({ open, locale, onClose, onInsertAsset }: LibraryD
               onClick={() => onInsertAsset(asset)}
               onDragStart={(e) => {
                 e.dataTransfer.setData('application/x-serpentboard-asset', JSON.stringify(asset));
+                onDragAssetStart?.(asset);
               }}
+              onDragEnd={() => onDragAssetEnd?.()}
               title={`${asset.displayName} — ${translate(locale, 'addToBoard')}`}
               type="button"
             >

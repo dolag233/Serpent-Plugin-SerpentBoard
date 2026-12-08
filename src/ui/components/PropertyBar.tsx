@@ -36,13 +36,10 @@ interface PropertyBarProps {
   lineStartHead: LineEndStyle;
   lineEndHead: LineEndStyle;
   lineDashStyle: LineDashStyle;
-  lineCurved: boolean;
   stageSize: { width: number; height: number };
   onChangeLineStartHead: (head: LineEndStyle) => void;
   onChangeLineEndHead: (head: LineEndStyle) => void;
   onChangeLineDashStyle: (dash: LineDashStyle) => void;
-  onChangeLineCurved: (curved: boolean) => void;
-  onToggleSelectedCurve: () => void;
   onChangeStrokeColor: (color: string) => void;
   onChangeFillColor: (color: string) => void;
   onChangeStrokeWidth: (width: number) => void;
@@ -51,7 +48,7 @@ interface PropertyBarProps {
   onChangeTextStyle: (patch: Partial<TextStyleValues>) => void;
   onUpdateSelected: (patch: Record<string, unknown>, commit?: boolean) => void;
   onAlign: (mode: AlignMode) => void;
-  onDistribute: (axis: 'horizontal' | 'vertical') => void;
+  onAutoArrange: (style: 'grid' | 'masonry') => void;
   onExtractPalette: (itemId: string) => void;
   onToggleCrop: (itemId: string) => void;
   croppingId: string | null;
@@ -82,13 +79,67 @@ const DASH_OPTIONS: Array<{
   value: LineDashStyle;
   icon: SbIconName;
   labelKey: 'lineSolid' | 'lineDashedTight' | 'lineDashed' | 'lineDashedWide' | 'lineDotted';
+  dasharray?: string;
+  round?: boolean;
 }> = [
   { value: 'solid', icon: 'line-solid', labelKey: 'lineSolid' },
-  { value: 'dashed-tight', icon: 'line-dashed-tight', labelKey: 'lineDashedTight' },
-  { value: 'dashed', icon: 'line-dashed', labelKey: 'lineDashed' },
-  { value: 'dashed-wide', icon: 'line-dashed-wide', labelKey: 'lineDashedWide' },
-  { value: 'dotted', icon: 'line-dotted', labelKey: 'lineDotted' },
+  { value: 'dashed-tight', icon: 'line-dashed-tight', labelKey: 'lineDashedTight', dasharray: '4 3' },
+  { value: 'dashed', icon: 'line-dashed', labelKey: 'lineDashed', dasharray: '7 5' },
+  { value: 'dashed-wide', icon: 'line-dashed-wide', labelKey: 'lineDashedWide', dasharray: '10 8' },
+  { value: 'dotted', icon: 'line-dotted', labelKey: 'lineDotted', dasharray: '1.8 4.5', round: true },
 ];
+
+function DashStylePreview({ opt, width = 36 }: { opt: (typeof DASH_OPTIONS)[number]; width?: number }) {
+  return (
+    <svg aria-hidden="true" height={14} viewBox={`0 0 ${width} 14`} width={width}>
+      <line
+        stroke="currentColor"
+        strokeDasharray={opt.dasharray}
+        strokeLinecap={opt.round ? 'round' : 'butt'}
+        strokeWidth={1.8}
+        x1={2}
+        x2={width - 2}
+        y1={7}
+        y2={7}
+      />
+    </svg>
+  );
+}
+
+function HeadStylePreview({ value, flip, width = 28 }: { value: LineEndStyle; flip: boolean; width?: number }) {
+  return (
+    <span className={flip ? 'sb-icon-flipped' : undefined}>
+      <svg aria-hidden="true" height={14} viewBox={`0 0 ${width} 14`} width={width}>
+        {value === 'none' && <line stroke="currentColor" strokeWidth={1.7} x1={2} x2={width - 2} y1={7} y2={7} />}
+        {value === 'arrow' && (
+          <>
+            <line stroke="currentColor" strokeWidth={1.7} x1={2} x2={width - 3} y1={7} y2={7} />
+            <polyline
+              fill="none"
+              points={`${width - 8},3 ${width - 3},7 ${width - 8},11`}
+              stroke="currentColor"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={1.7}
+            />
+          </>
+        )}
+        {value === 'dot' && (
+          <>
+            <line stroke="currentColor" strokeWidth={1.7} x1={2} x2={width - 7} y1={7} y2={7} />
+            <circle cx={width - 5} cy={7} fill="currentColor" r={2.8} />
+          </>
+        )}
+        {value === 'diamond' && (
+          <>
+            <line stroke="currentColor" strokeWidth={1.7} x1={2} x2={width - 9} y1={7} y2={7} />
+            <polygon fill="currentColor" points={`${width - 5.5},3.2 ${width - 1.5},7 ${width - 5.5},10.8 ${width - 9.5},7`} />
+          </>
+        )}
+      </svg>
+    </span>
+  );
+}
 
 export function PropertyBar({
   activeTool,
@@ -102,13 +153,10 @@ export function PropertyBar({
   lineStartHead,
   lineEndHead,
   lineDashStyle,
-  lineCurved,
   stageSize,
   onChangeLineStartHead,
   onChangeLineEndHead,
   onChangeLineDashStyle,
-  onChangeLineCurved,
-  onToggleSelectedCurve,
   onChangeStrokeColor,
   onChangeFillColor,
   onChangeStrokeWidth,
@@ -117,7 +165,7 @@ export function PropertyBar({
   onChangeTextStyle,
   onUpdateSelected,
   onAlign,
-  onDistribute,
+  onAutoArrange,
   onExtractPalette,
   onToggleCrop,
   croppingId,
@@ -251,10 +299,6 @@ export function PropertyBar({
       : lineDashStyle)
     : (first?.kind === 'shape' ? (first.lineStyle ?? (first.dashed ? 'dashed' : 'solid')) : lineDashStyle);
 
-  const currentCurved = selectedLine
-    ? Boolean((selectedLine.kind === 'connector' || selectedLine.kind === 'shape') && selectedLine.controlPoint)
-    : lineCurved;
-
   const handleStartDrag = (e: ReactMouseEvent) => {
     e.stopPropagation();
     const startX = e.clientX;
@@ -299,29 +343,26 @@ export function PropertyBar({
           title={triggerTitle}
           type="button"
         >
-          <span className={flipIcon ? 'sb-icon-flipped' : undefined}>
-            <SbIcon name={activeOpt.icon} size={14} />
-          </span>
+          <HeadStylePreview flip={flipIcon} value={activeOpt.value} width={22} />
           <span className="sb-prop-dropdown-chevron" aria-hidden="true">▾</span>
         </button>
         {isOpen && (
-          <div className="sb-prop-dropdown-menu" role="listbox">
+          <div className="sb-prop-dropdown-menu sb-prop-dropdown-menu--visual" role="listbox">
             {HEAD_OPTIONS.map((opt) => (
               <button
+                aria-label={translate(locale, opt.labelKey)}
                 aria-selected={currentValue === opt.value}
-                className={`sb-prop-dropdown-item${currentValue === opt.value ? ' is-active' : ''}`}
+                className={`sb-prop-dropdown-item sb-prop-dropdown-item--visual${currentValue === opt.value ? ' is-active' : ''}`}
                 key={`${menuKey}-${opt.value}`}
                 onClick={() => {
                   onSelect(opt.value);
                   setOpenMenu(null);
                 }}
                 role="option"
+                title={translate(locale, opt.labelKey)}
                 type="button"
               >
-                <span className={flipIcon ? 'sb-icon-flipped' : undefined}>
-                  <SbIcon name={opt.icon} size={14} />
-                </span>
-                <span>{translate(locale, opt.labelKey)}</span>
+                <HeadStylePreview flip={flipIcon} value={opt.value} width={34} />
               </button>
             ))}
           </div>
@@ -388,22 +429,6 @@ export function PropertyBar({
               onUpdateSelected({ endHead: val, arrowEnd: val !== 'none' }, true);
             }
           })}
-          <button
-            aria-label={translate(locale, currentCurved ? 'straightLine' : 'curveLine')}
-            className={`sb-icon-btn sb-icon-btn--sm${currentCurved ? ' is-active' : ''}`}
-            data-tip={translate(locale, currentCurved ? 'straightLine' : 'curveLine')}
-            onClick={() => {
-              if (selectedLine) {
-                onToggleSelectedCurve();
-              } else {
-                onChangeLineCurved(!lineCurved);
-              }
-            }}
-            title={translate(locale, currentCurved ? 'straightLine' : 'curveLine')}
-            type="button"
-          >
-            <SbIcon name="line-curve" size={14} />
-          </button>
         </div>
       )}
 
@@ -424,15 +449,16 @@ export function PropertyBar({
                 title={dashTriggerTitle}
                 type="button"
               >
-                <SbIcon name={activeDash.icon} size={14} />
+                <DashStylePreview opt={activeDash} width={22} />
                 <span className="sb-prop-dropdown-chevron" aria-hidden="true">▾</span>
               </button>
               {isOpen && (
-                <div className="sb-prop-dropdown-menu" role="listbox">
+                <div className="sb-prop-dropdown-menu sb-prop-dropdown-menu--visual" role="listbox">
                   {DASH_OPTIONS.map((opt) => (
                     <button
+                      aria-label={translate(locale, opt.labelKey)}
                       aria-selected={currentDash === opt.value}
-                      className={`sb-prop-dropdown-item${currentDash === opt.value ? ' is-active' : ''}`}
+                      className={`sb-prop-dropdown-item sb-prop-dropdown-item--visual${currentDash === opt.value ? ' is-active' : ''}`}
                       key={`dash-${opt.value}`}
                       onClick={() => {
                         onChangeLineDashStyle(opt.value);
@@ -442,10 +468,10 @@ export function PropertyBar({
                         setOpenMenu(null);
                       }}
                       role="option"
+                      title={translate(locale, opt.labelKey)}
                       type="button"
                     >
-                      <SbIcon name={opt.icon} size={14} />
-                      <span>{translate(locale, opt.labelKey)}</span>
+                      <DashStylePreview opt={opt} width={44} />
                     </button>
                   ))}
                 </div>
@@ -752,12 +778,9 @@ export function PropertyBar({
           <button aria-label={translate(locale, 'alignTop')} className="sb-icon-btn sb-icon-btn--sm" data-tip={translate(locale, 'alignTop')} onClick={() => onAlign('top')} title={translate(locale, 'alignTop')} type="button"><SbIcon name="align-top" size={14} /></button>
           <button aria-label={translate(locale, 'alignMiddle')} className="sb-icon-btn sb-icon-btn--sm" data-tip={translate(locale, 'alignMiddle')} onClick={() => onAlign('middle')} title={translate(locale, 'alignMiddle')} type="button"><SbIcon name="align-middle" size={14} /></button>
           <button aria-label={translate(locale, 'alignBottom')} className="sb-icon-btn sb-icon-btn--sm" data-tip={translate(locale, 'alignBottom')} onClick={() => onAlign('bottom')} title={translate(locale, 'alignBottom')} type="button"><SbIcon name="align-bottom" size={14} /></button>
-          {selectedItems.length >= 3 && (
-            <>
-              <button aria-label={translate(locale, 'distributeH')} className="sb-icon-btn sb-icon-btn--sm" data-tip={translate(locale, 'distributeH')} onClick={() => onDistribute('horizontal')} title={translate(locale, 'distributeH')} type="button"><SbIcon name="dist-h" size={14} /></button>
-              <button aria-label={translate(locale, 'distributeV')} className="sb-icon-btn sb-icon-btn--sm" data-tip={translate(locale, 'distributeV')} onClick={() => onDistribute('vertical')} title={translate(locale, 'distributeV')} type="button"><SbIcon name="dist-v" size={14} /></button>
-            </>
-          )}
+          <span className="sb-prop-sep" />
+          <button aria-label={translate(locale, 'autoArrangeGrid')} className="sb-icon-btn sb-icon-btn--sm" data-tip={translate(locale, 'autoArrangeGrid')} onClick={() => onAutoArrange('grid')} title={translate(locale, 'autoArrangeGrid')} type="button"><SbIcon name="grid-arrange" size={14} /></button>
+          <button aria-label={translate(locale, 'autoArrangeMasonry')} className="sb-icon-btn sb-icon-btn--sm" data-tip={translate(locale, 'autoArrangeMasonry')} onClick={() => onAutoArrange('masonry')} title={translate(locale, 'autoArrangeMasonry')} type="button"><SbIcon name="masonry" size={14} /></button>
         </div>
       )}
 

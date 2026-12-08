@@ -14728,6 +14728,14 @@
         "*"
       );
     }
+    toggleHostSidePanels() {
+      window.parent.postMessage(
+        {
+          type: "plugin-ui.toggle-side-panels"
+        },
+        "*"
+      );
+    }
     invokeCommand(commandId, input, timeoutMs = 35e3) {
       const requestId = crypto.randomUUID();
       return new Promise((resolve, reject) => {
@@ -15341,36 +15349,6 @@
       return d ? moveItemBy(it, d.dx, d.dy) : it;
     });
   }
-  function distributeItems(items, selectedIds, axis) {
-    const targets = items.filter((it) => selectedIds.has(it.id) && !it.locked);
-    if (targets.length < 3) return [...items];
-    const entries = targets.map((item) => ({ item, bounds: getItemBounds(item) })).sort(
-      (a, b) => axis === "horizontal" ? a.bounds.minX - b.bounds.minX : a.bounds.minY - b.bounds.minY
-    );
-    const first = entries[0];
-    const last = entries[entries.length - 1];
-    const span = axis === "horizontal" ? last.bounds.maxX - first.bounds.minX : last.bounds.maxY - first.bounds.minY;
-    const totalSize = entries.reduce(
-      (sum, entry) => sum + (axis === "horizontal" ? entry.bounds.width : entry.bounds.height),
-      0
-    );
-    const gap = (span - totalSize) / (entries.length - 1);
-    const deltaById = /* @__PURE__ */ new Map();
-    let cursor = axis === "horizontal" ? first.bounds.minX : first.bounds.minY;
-    for (const entry of entries) {
-      if (axis === "horizontal") {
-        deltaById.set(entry.item.id, { dx: cursor - entry.bounds.minX, dy: 0 });
-        cursor += entry.bounds.width + gap;
-      } else {
-        deltaById.set(entry.item.id, { dx: 0, dy: cursor - entry.bounds.minY });
-        cursor += entry.bounds.height + gap;
-      }
-    }
-    return items.map((it) => {
-      const d = deltaById.get(it.id);
-      return d ? moveItemBy(it, d.dx, d.dy) : it;
-    });
-  }
   function arrangeItemsAuto(items, selectedIds, style, gap = 24) {
     const targets = items.filter((it) => {
       if (it.locked || it.hidden) return false;
@@ -15818,13 +15796,19 @@
           ctx.lineJoin = "round";
           ctx.beginPath();
           ctx.moveTo(item.points[0][0], item.points[0][1]);
-          for (let i = 1; i < item.points.length - 1; i += 1) {
-            const xc = (item.points[i][0] + item.points[i + 1][0]) / 2;
-            const yc = (item.points[i][1] + item.points[i + 1][1]) / 2;
-            ctx.quadraticCurveTo(item.points[i][0], item.points[i][1], xc, yc);
+          if (item.linear) {
+            for (let i = 1; i < item.points.length; i += 1) {
+              ctx.lineTo(item.points[i][0], item.points[i][1]);
+            }
+          } else {
+            for (let i = 1; i < item.points.length - 1; i += 1) {
+              const xc = (item.points[i][0] + item.points[i + 1][0]) / 2;
+              const yc = (item.points[i][1] + item.points[i + 1][1]) / 2;
+              ctx.quadraticCurveTo(item.points[i][0], item.points[i][1], xc, yc);
+            }
+            const last = item.points[item.points.length - 1];
+            ctx.lineTo(last[0], last[1]);
           }
-          const last = item.points[item.points.length - 1];
-          ctx.lineTo(last[0], last[1]);
           ctx.stroke();
           ctx.restore();
           break;
@@ -16139,6 +16123,211 @@
     };
   }
 
+  // src/ui/canvas/modifiers.ts
+  function computeModifiedBoxDraw(start, current, options) {
+    let dx = current.x - start.x;
+    let dy = current.y - start.y;
+    if (options.constrainAspect) {
+      const side = Math.max(Math.abs(dx), Math.abs(dy));
+      dx = (dx >= 0 ? 1 : -1) * side;
+      dy = (dy >= 0 ? 1 : -1) * side;
+    }
+    if (options.fromCenter) {
+      const hw = Math.abs(dx);
+      const hh = Math.abs(dy);
+      return {
+        x: start.x - hw,
+        y: start.y - hh,
+        w: hw * 2,
+        h: hh * 2
+      };
+    }
+    return {
+      x: dx >= 0 ? start.x : start.x + dx,
+      y: dy >= 0 ? start.y : start.y + dy,
+      w: Math.abs(dx),
+      h: Math.abs(dy)
+    };
+  }
+  function computeModifiedLineSegment(start, current, options) {
+    let vx = current.x - start.x;
+    let vy = current.y - start.y;
+    if (options.snapAngle) {
+      const angle = Math.atan2(vy, vx);
+      const snapped = Math.round(angle / (Math.PI / 12)) * (Math.PI / 12);
+      const dist = Math.hypot(vx, vy);
+      vx = Math.cos(snapped) * dist;
+      vy = Math.sin(snapped) * dist;
+    }
+    if (options.fromCenter) {
+      return {
+        x1: start.x - vx,
+        y1: start.y - vy,
+        dx: vx * 2,
+        dy: vy * 2
+      };
+    }
+    return {
+      x1: start.x,
+      y1: start.y,
+      dx: vx,
+      dy: vy
+    };
+  }
+  function computeModifiedResizeBox(orig, handle, dx, dy, minW, minH, options) {
+    const hasW = handle.includes("w");
+    const hasE = handle.includes("e");
+    const hasN = handle.includes("n");
+    const hasS = handle.includes("s");
+    const origCx = orig.x + orig.w / 2;
+    const origCy = orig.y + orig.h / 2;
+    const ratio = Math.max(0.05, orig.w / Math.max(1, orig.h));
+    let minX = orig.x;
+    let maxX = orig.x + orig.w;
+    let minY = orig.y;
+    let maxY = orig.y + orig.h;
+    if (options.fromCenter) {
+      if (hasE || hasW) {
+        const signed = hasE ? dx : -dx;
+        const halfW = Math.max(minW / 2, orig.w / 2 + signed);
+        minX = origCx - halfW;
+        maxX = origCx + halfW;
+      }
+      if (hasN || hasS) {
+        const signed = hasS ? dy : -dy;
+        const halfH = Math.max(minH / 2, orig.h / 2 + signed);
+        minY = origCy - halfH;
+        maxY = origCy + halfH;
+      }
+    } else {
+      if (hasE) maxX = Math.max(minX + minW, orig.x + orig.w + dx);
+      if (hasS) maxY = Math.max(minY + minH, orig.y + orig.h + dy);
+      if (hasW) minX = Math.min(maxX - minW, orig.x + dx);
+      if (hasN) minY = Math.min(maxY - minH, orig.y + dy);
+    }
+    let w = maxX - minX;
+    let h = maxY - minY;
+    if (options.keepAspect) {
+      const horizScale = Math.abs(dx) / Math.max(1, orig.w);
+      const vertScale = Math.abs(dy) / Math.max(1, orig.h);
+      const useHeightPrimary = !hasE && !hasW ? true : (hasN || hasS) && vertScale > horizScale;
+      if (useHeightPrimary) {
+        w = Math.max(minW, h * ratio);
+        h = w / ratio;
+      } else {
+        h = Math.max(minH, w / ratio);
+        w = h * ratio;
+      }
+      if (h < minH) {
+        h = minH;
+        w = h * ratio;
+      }
+      if (w < minW) {
+        w = minW;
+        h = w / ratio;
+      }
+      if (options.fromCenter) {
+        minX = origCx - w / 2;
+        minY = origCy - h / 2;
+      } else {
+        minX = hasW ? maxX - w : hasE ? minX : origCx - w / 2;
+        minY = hasN ? maxY - h : hasS ? minY : origCy - h / 2;
+      }
+    }
+    return { x: minX, y: minY, w, h };
+  }
+  function constrainDragDeltaAxis(dx, dy, constrainAxis) {
+    if (!constrainAxis) return { dx, dy };
+    return Math.abs(dx) >= Math.abs(dy) ? { dx, dy: 0 } : { dx: 0, dy };
+  }
+  function filterUnlockedSelectionIds(items, candidateIds) {
+    const dragIds = /* @__PURE__ */ new Set();
+    for (const item of items) {
+      if (candidateIds.has(item.id) && !item.locked) {
+        dragIds.add(item.id);
+      }
+    }
+    return dragIds;
+  }
+  function computeLinkedInsertSlots(assets, origin) {
+    if (assets.length === 0) return [];
+    if (assets.length === 1) {
+      const asset = assets[0];
+      const isAudio = asset.mediaType === "audio";
+      const ratio = asset.width && asset.height ? asset.width / asset.height : 16 / 10;
+      const w = isAudio ? 360 : 300;
+      const h = isAudio ? 78 : Math.max(120, Math.min(480, Math.round(w / ratio)));
+      const x = Math.round(origin.x - w / 2);
+      const y = Math.round(origin.y - h / 2);
+      return [{ asset, bounds: { minX: x, minY: y, maxX: x + w, maxY: y + h, width: w, height: h } }];
+    }
+    const cols = Math.max(1, Math.ceil(Math.sqrt(assets.length)));
+    const cellW = 320;
+    const gap = 24;
+    const startX = origin.x - (Math.min(cols, assets.length) * (cellW + gap) - gap) / 2;
+    let cursorY = origin.y - 160;
+    let rowMaxH = 0;
+    return assets.map((asset, idx) => {
+      const col = idx % cols;
+      if (col === 0 && idx > 0) {
+        cursorY += rowMaxH + gap;
+        rowMaxH = 0;
+      }
+      const isAudio = asset.mediaType === "audio";
+      const ratio = asset.width && asset.height ? asset.width / asset.height : 16 / 10;
+      const w = isAudio ? 360 : 300;
+      const h = isAudio ? 78 : Math.max(120, Math.min(480, Math.round(w / ratio)));
+      rowMaxH = Math.max(rowMaxH, h);
+      const x = Math.round(startX + col * (cellW + gap));
+      const y = Math.round(cursorY);
+      return {
+        asset,
+        bounds: { minX: x, minY: y, maxX: x + w, maxY: y + h, width: w, height: h }
+      };
+    });
+  }
+  function computeExternalFileBounds(count, index, origin, kind = "image") {
+    const w = kind === "audio" ? 360 : kind === "video" ? 320 : 300;
+    const h = kind === "audio" ? 78 : kind === "video" ? 200 : 220;
+    if (count <= 1) {
+      return {
+        x: Math.round(origin.x - w / 2),
+        y: Math.round(origin.y - h / 2),
+        w,
+        h
+      };
+    }
+    const cols = Math.min(3, count);
+    const rows = Math.ceil(count / 3);
+    const stepX = 320;
+    const stepY = 240;
+    const totalW = (cols - 1) * stepX + w;
+    const totalH = (rows - 1) * stepY + h;
+    const col = index % 3;
+    const row = Math.floor(index / 3);
+    return {
+      x: Math.round(origin.x - totalW / 2 + col * stepX),
+      y: Math.round(origin.y - totalH / 2 + row * stepY),
+      w,
+      h
+    };
+  }
+  function computeArrowNudgeDelta(key, shiftKey) {
+    const step = shiftKey ? 10 : 1;
+    switch (key) {
+      case "ArrowUp":
+        return { dx: 0, dy: -step };
+      case "ArrowDown":
+        return { dx: 0, dy: step };
+      case "ArrowLeft":
+        return { dx: -step, dy: 0 };
+      case "ArrowRight":
+        return { dx: step, dy: 0 };
+      default:
+        return null;
+    }
+  }
+
   // src/ui/components/AnnotationNodes.tsx
   var import_react = __toESM(require_react());
 
@@ -16171,8 +16360,9 @@
       saveNow: "\u4FDD\u5B58 (\u2318/Ctrl+S)",
       loadingBoard: "\u6B63\u5728\u52A0\u8F7D\u753B\u677F\u2026",
       toggleSidebar: "\u5C55\u5F00/\u6536\u8D77\u753B\u677F\u5217\u8868",
-      collapseSidebar: "\u6536\u8D77\u4FA7\u8FB9\u680F",
-      expandSidebar: "\u5C55\u5F00\u4FA7\u8FB9\u680F",
+      collapseSidebar: "\u6536\u8D77/\u5C55\u5F00\u8F6F\u4EF6\u4FA7\u8FB9\u680F",
+      expandSidebar: "\u5C55\u5F00/\u6536\u8D77\u8F6F\u4EF6\u4FA7\u8FB9\u680F",
+      toggleHostSidebars: "\u5C55\u5F00/\u6536\u8D77\u8F6F\u4EF6\u4FA7\u8FB9\u680F",
       toggleLibraryDrawer: "\u7D20\u6750\u5E93",
       exportBoard: "\u5BFC\u51FA\u56FE\u7247",
       emptyCanvasTitle: "\u753B\u677F\u8FD8\u662F\u7A7A\u7684",
@@ -16370,8 +16560,9 @@
       saveNow: "Save (\u2318/Ctrl+S)",
       loadingBoard: "Loading board\u2026",
       toggleSidebar: "Toggle boards sidebar",
-      collapseSidebar: "Collapse Sidebar",
-      expandSidebar: "Expand Sidebar",
+      collapseSidebar: "Toggle App Sidebars",
+      expandSidebar: "Toggle App Sidebars",
+      toggleHostSidebars: "Toggle App Sidebars",
       toggleLibraryDrawer: "Library",
       exportBoard: "Export Image",
       emptyCanvasTitle: "Empty Board",
@@ -16786,6 +16977,7 @@
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
+                    if (e.button !== 0) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -16810,6 +17002,7 @@
               if (!item.locked) onChangeEditingId(item.id);
             },
             onMouseDown: (e) => {
+              if (e.button !== 0) return;
               if (isEditing) {
                 e.stopPropagation();
                 return;
@@ -16850,6 +17043,7 @@
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
+                    if (e.button !== 0) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -16891,6 +17085,7 @@
               if (!item.locked) onChangeEditingId(item.id);
             },
             onMouseDown: (e) => {
+              if (e.button !== 0) return;
               if (isEditing) {
                 e.stopPropagation();
                 return;
@@ -16934,6 +17129,7 @@
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
+                    if (e.button !== 0) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -16982,6 +17178,7 @@
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
+                    if (e.button !== 0) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -17004,6 +17201,7 @@
             if (!item.locked) onChangeEditingId(item.id);
           },
           onMouseDown: (e) => {
+            if (e.button !== 0) return;
             if (isEditing) {
               e.stopPropagation();
               return;
@@ -17398,6 +17596,11 @@
     file: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" }),
       /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M14 2v4a2 2 0 0 0 2 2h4" })
+    ] }),
+    "side-panels": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M8 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M16 3v18" })
     ] })
   };
   function SbIcon({
@@ -18025,6 +18228,7 @@
             {
               className: `sb-resize-handle is-${handle}`,
               onMouseDown: (e) => {
+                if (e.button !== 0) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onStartResize(e, item, handle);
@@ -18690,7 +18894,7 @@
       }
     );
   }
-  function LibraryDrawer({ open, locale, onClose, onInsertAsset }) {
+  function LibraryDrawer({ open, locale, onClose, onInsertAsset, onDragAssetStart, onDragAssetEnd }) {
     const [query, setQuery] = (0, import_react8.useState)("");
     const [folderId, setFolderId] = (0, import_react8.useState)("");
     const [collectionId, setCollectionId] = (0, import_react8.useState)("");
@@ -18863,7 +19067,9 @@
               onClick: () => onInsertAsset(asset),
               onDragStart: (e) => {
                 e.dataTransfer.setData("application/x-serpentboard-asset", JSON.stringify(asset));
+                onDragAssetStart?.(asset);
               },
+              onDragEnd: () => onDragAssetEnd?.(),
               title: `${asset.displayName} \u2014 ${translate(locale, "addToBoard")}`,
               type: "button",
               children: [
@@ -19269,6 +19475,7 @@
             {
               className: `sb-resize-handle is-${handle}${isCropping ? " is-crop" : ""}`,
               onMouseDown: (e) => {
+                if (e.button !== 0) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onStartResize(e, item, handle);
@@ -19447,11 +19654,53 @@
   ];
   var DASH_OPTIONS = [
     { value: "solid", icon: "line-solid", labelKey: "lineSolid" },
-    { value: "dashed-tight", icon: "line-dashed-tight", labelKey: "lineDashedTight" },
-    { value: "dashed", icon: "line-dashed", labelKey: "lineDashed" },
-    { value: "dashed-wide", icon: "line-dashed-wide", labelKey: "lineDashedWide" },
-    { value: "dotted", icon: "line-dotted", labelKey: "lineDotted" }
+    { value: "dashed-tight", icon: "line-dashed-tight", labelKey: "lineDashedTight", dasharray: "4 3" },
+    { value: "dashed", icon: "line-dashed", labelKey: "lineDashed", dasharray: "7 5" },
+    { value: "dashed-wide", icon: "line-dashed-wide", labelKey: "lineDashedWide", dasharray: "10 8" },
+    { value: "dotted", icon: "line-dotted", labelKey: "lineDotted", dasharray: "1.8 4.5", round: true }
   ];
+  function DashStylePreview({ opt, width = 36 }) {
+    return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("svg", { "aria-hidden": "true", height: 14, viewBox: `0 0 ${width} 14`, width, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+      "line",
+      {
+        stroke: "currentColor",
+        strokeDasharray: opt.dasharray,
+        strokeLinecap: opt.round ? "round" : "butt",
+        strokeWidth: 1.8,
+        x1: 2,
+        x2: width - 2,
+        y1: 7,
+        y2: 7
+      }
+    ) });
+  }
+  function HeadStylePreview({ value, flip, width = 28 }) {
+    return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: flip ? "sb-icon-flipped" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("svg", { "aria-hidden": "true", height: 14, viewBox: `0 0 ${width} 14`, width, children: [
+      value === "none" && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 2, y1: 7, y2: 7 }),
+      value === "arrow" && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 3, y1: 7, y2: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+          "polyline",
+          {
+            fill: "none",
+            points: `${width - 8},3 ${width - 3},7 ${width - 8},11`,
+            stroke: "currentColor",
+            strokeLinecap: "round",
+            strokeLinejoin: "round",
+            strokeWidth: 1.7
+          }
+        )
+      ] }),
+      value === "dot" && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 7, y1: 7, y2: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("circle", { cx: width - 5, cy: 7, fill: "currentColor", r: 2.8 })
+      ] }),
+      value === "diamond" && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 9, y1: 7, y2: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("polygon", { fill: "currentColor", points: `${width - 5.5},3.2 ${width - 1.5},7 ${width - 5.5},10.8 ${width - 9.5},7` })
+      ] })
+    ] }) });
+  }
   function PropertyBar({
     activeTool,
     selectedItems,
@@ -19464,13 +19713,10 @@
     lineStartHead,
     lineEndHead,
     lineDashStyle,
-    lineCurved,
     stageSize,
     onChangeLineStartHead,
     onChangeLineEndHead,
     onChangeLineDashStyle,
-    onChangeLineCurved,
-    onToggleSelectedCurve,
     onChangeStrokeColor,
     onChangeFillColor,
     onChangeStrokeWidth,
@@ -19479,7 +19725,7 @@
     onChangeTextStyle,
     onUpdateSelected,
     onAlign,
-    onDistribute,
+    onAutoArrange,
     onExtractPalette,
     onToggleCrop,
     croppingId,
@@ -19563,7 +19809,6 @@
     const currentStartHead = selectedLine ? selectedLine.kind === "connector" ? selectedLine.startHead ?? (selectedLine.arrowStart ? "arrow" : "none") : selectedLine.kind === "shape" ? selectedLine.startHead ?? (selectedLine.shape === "double-arrow" ? "arrow" : "none") : lineStartHead : lineStartHead;
     const currentEndHead = selectedLine ? selectedLine.kind === "connector" ? selectedLine.endHead ?? (selectedLine.arrowEnd ? "arrow" : "none") : selectedLine.kind === "shape" ? selectedLine.endHead ?? (selectedLine.shape === "arrow" || selectedLine.shape === "double-arrow" ? "arrow" : "none") : lineEndHead : lineEndHead;
     const currentDash = selectedLine ? selectedLine.kind === "connector" || selectedLine.kind === "shape" ? selectedLine.lineStyle ?? ("dashed" in selectedLine && selectedLine.dashed ? "dashed" : "solid") : lineDashStyle : first?.kind === "shape" ? first.lineStyle ?? (first.dashed ? "dashed" : "solid") : lineDashStyle;
-    const currentCurved = selectedLine ? Boolean((selectedLine.kind === "connector" || selectedLine.kind === "shape") && selectedLine.controlPoint) : lineCurved;
     const handleStartDrag = (e) => {
       e.stopPropagation();
       const startX = e.clientX;
@@ -19601,26 +19846,25 @@
             title: triggerTitle,
             type: "button",
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: flipIcon ? "sb-icon-flipped" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: activeOpt.icon, size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(HeadStylePreview, { flip: flipIcon, value: activeOpt.value, width: 22 }),
               /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-dropdown-chevron", "aria-hidden": "true", children: "\u25BE" })
             ]
           }
         ),
-        isOpen && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-dropdown-menu", role: "listbox", children: HEAD_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+        isOpen && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-dropdown-menu sb-prop-dropdown-menu--visual", role: "listbox", children: HEAD_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
           "button",
           {
+            "aria-label": translate(locale, opt.labelKey),
             "aria-selected": currentValue === opt.value,
-            className: `sb-prop-dropdown-item${currentValue === opt.value ? " is-active" : ""}`,
+            className: `sb-prop-dropdown-item sb-prop-dropdown-item--visual${currentValue === opt.value ? " is-active" : ""}`,
             onClick: () => {
               onSelect(opt.value);
               setOpenMenu(null);
             },
             role: "option",
+            title: translate(locale, opt.labelKey),
             type: "button",
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: flipIcon ? "sb-icon-flipped" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: opt.icon, size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { children: translate(locale, opt.labelKey) })
-            ]
+            children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(HeadStylePreview, { flip: flipIcon, value: opt.value, width: 34 })
           },
           `${menuKey}-${opt.value}`
         )) })
@@ -19689,25 +19933,7 @@
                 if (selectedLine) {
                   onUpdateSelected({ endHead: val, arrowEnd: val !== "none" }, true);
                 }
-              }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
-                "button",
-                {
-                  "aria-label": translate(locale, currentCurved ? "straightLine" : "curveLine"),
-                  className: `sb-icon-btn sb-icon-btn--sm${currentCurved ? " is-active" : ""}`,
-                  "data-tip": translate(locale, currentCurved ? "straightLine" : "curveLine"),
-                  onClick: () => {
-                    if (selectedLine) {
-                      onToggleSelectedCurve();
-                    } else {
-                      onChangeLineCurved(!lineCurved);
-                    }
-                  },
-                  title: translate(locale, currentCurved ? "straightLine" : "curveLine"),
-                  type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "line-curve", size: 14 })
-                }
-              )
+              })
             ] }),
             (isLineContext || isRectOrEllipseContext) && (() => {
               const activeDash = DASH_OPTIONS.find((o) => o.value === currentDash) ?? DASH_OPTIONS[0];
@@ -19726,16 +19952,17 @@
                     title: dashTriggerTitle,
                     type: "button",
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: activeDash.icon, size: 14 }),
+                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(DashStylePreview, { opt: activeDash, width: 22 }),
                       /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-dropdown-chevron", "aria-hidden": "true", children: "\u25BE" })
                     ]
                   }
                 ),
-                isOpen && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-dropdown-menu", role: "listbox", children: DASH_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+                isOpen && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-dropdown-menu sb-prop-dropdown-menu--visual", role: "listbox", children: DASH_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
                   "button",
                   {
+                    "aria-label": translate(locale, opt.labelKey),
                     "aria-selected": currentDash === opt.value,
-                    className: `sb-prop-dropdown-item${currentDash === opt.value ? " is-active" : ""}`,
+                    className: `sb-prop-dropdown-item sb-prop-dropdown-item--visual${currentDash === opt.value ? " is-active" : ""}`,
                     onClick: () => {
                       onChangeLineDashStyle(opt.value);
                       if (selectedLine || first?.kind === "shape") {
@@ -19744,11 +19971,9 @@
                       setOpenMenu(null);
                     },
                     role: "option",
+                    title: translate(locale, opt.labelKey),
                     type: "button",
-                    children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: opt.icon, size: 14 }),
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { children: translate(locale, opt.labelKey) })
-                    ]
+                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(DashStylePreview, { opt, width: 44 })
                   },
                   `dash-${opt.value}`
                 )) })
@@ -20066,10 +20291,9 @@
               /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignTop"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignTop"), onClick: () => onAlign("top"), title: translate(locale, "alignTop"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-top", size: 14 }) }),
               /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignMiddle"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignMiddle"), onClick: () => onAlign("middle"), title: translate(locale, "alignMiddle"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-middle", size: 14 }) }),
               /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignBottom"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignBottom"), onClick: () => onAlign("bottom"), title: translate(locale, "alignBottom"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-bottom", size: 14 }) }),
-              selectedItems.length >= 3 && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "distributeH"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "distributeH"), onClick: () => onDistribute("horizontal"), title: translate(locale, "distributeH"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "dist-h", size: 14 }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "distributeV"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "distributeV"), onClick: () => onDistribute("vertical"), title: translate(locale, "distributeV"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "dist-v", size: 14 }) })
-              ] })
+              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-sep" }),
+              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "autoArrangeGrid"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "autoArrangeGrid"), onClick: () => onAutoArrange("grid"), title: translate(locale, "autoArrangeGrid"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "grid-arrange", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "autoArrangeMasonry"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "autoArrangeMasonry"), onClick: () => onAutoArrange("masonry"), title: translate(locale, "autoArrangeMasonry"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "masonry", size: 14 }) })
             ] })
           ] }),
           isTextContext && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-propbar-row", children: [
@@ -20497,7 +20721,6 @@
     ],
     [
       { id: "text", icon: "text", labelKey: "toolText", shortcut: "T" },
-      { id: "sticky", icon: "sticky", labelKey: "toolSticky", shortcut: "N" },
       { id: "frame", icon: "frame", labelKey: "toolFrame", shortcut: "F" }
     ]
   ];
@@ -20538,13 +20761,19 @@
 
   // src/ui/components/VectorLayer.tsx
   var import_jsx_runtime14 = __toESM(require_jsx_runtime());
-  function strokeToSmoothPath(points) {
+  function strokeToPath(points, linear) {
     if (points.length === 0) return "";
     if (points.length === 1) {
       const [x, y] = points[0];
       return `M ${x} ${y} L ${x + 0.1} ${y + 0.1}`;
     }
     const cmds = [`M ${points[0][0]} ${points[0][1]}`];
+    if (linear) {
+      for (let i = 1; i < points.length; i += 1) {
+        cmds.push(`L ${points[i][0]} ${points[i][1]}`);
+      }
+      return cmds.join(" ");
+    }
     for (let i = 1; i < points.length - 1; i += 1) {
       const xc = (points[i][0] + points[i + 1][0]) / 2;
       const yc = (points[i][1] + points[i + 1][1]) / 2;
@@ -20629,6 +20858,7 @@
     draftShape,
     draftConnector,
     draftFrame,
+    draftPolylineGuide,
     marqueeBounds,
     snapGuides,
     onPointerDownVector,
@@ -20657,6 +20887,7 @@
         cy: h.y,
         fill: "#ffffff",
         onMouseDown: (e) => {
+          if (e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
           onStartVectorResize(e, targetItem, h.id);
@@ -20676,6 +20907,7 @@
           cy: y1,
           fill: "#3b82f6",
           onMouseDown: (e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
             onStartLineHandleDrag(e, item, "start");
@@ -20698,6 +20930,7 @@
             onResetLineCurve(item);
           },
           onMouseDown: (e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
             onStartLineHandleDrag(e, item, "mid");
@@ -20715,6 +20948,7 @@
           cy: y2,
           fill: "#3b82f6",
           onMouseDown: (e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
             onStartLineHandleDrag(e, item, "end");
@@ -20730,7 +20964,7 @@
       renderable.map((item) => {
         const selected = selectedIds.has(item.id);
         if (item.kind === "stroke") {
-          const d2 = strokeToSmoothPath(item.points);
+          const d2 = strokeToPath(item.points, item.linear);
           return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
             "g",
             {
@@ -21005,6 +21239,21 @@
           y: draftFrame.minY
         }
       ),
+      draftPolylineGuide && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+        "line",
+        {
+          opacity: Math.min(0.6, draftPolylineGuide.opacity * 0.6),
+          pointerEvents: "none",
+          stroke: draftPolylineGuide.color,
+          strokeDasharray: `${5 * invZoom} ${4 * invZoom}`,
+          strokeLinecap: "round",
+          strokeWidth: draftPolylineGuide.strokeWidth,
+          x1: draftPolylineGuide.from[0],
+          x2: draftPolylineGuide.to[0],
+          y1: draftPolylineGuide.from[1],
+          y2: draftPolylineGuide.to[1]
+        }
+      ),
       marqueeBounds && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
         "rect",
         {
@@ -21033,7 +21282,6 @@
     KeyR: "rect",
     KeyO: "ellipse",
     KeyT: "text",
-    KeyN: "sticky",
     KeyF: "frame"
   };
   function hexToRgba(hex, alpha) {
@@ -21083,18 +21331,6 @@
       if (it.zIndex > max) max = it.zIndex;
     }
     return max + 1;
-  }
-  function defaultCurveControlPoint(x1, y1, x2, y2) {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const len = Math.max(1, Math.hypot(dx, dy));
-    const mx = (x1 + x2) / 2;
-    const my = (y1 + y2) / 2;
-    const offset = Math.max(24, Math.min(120, len * 0.25));
-    return {
-      x: mx - dy / len * offset,
-      y: my + dx / len * offset
-    };
   }
   function findContainingFrame(items, centerX, centerY, excludeId) {
     let match = null;
@@ -21184,13 +21420,15 @@
     const [lineStartHead, setLineStartHead] = (0, import_react12.useState)("none");
     const [lineEndHead, setLineEndHead] = (0, import_react12.useState)("none");
     const [lineDashStyle, setLineDashStyle] = (0, import_react12.useState)("solid");
-    const [lineCurved, setLineCurved] = (0, import_react12.useState)(false);
     const [commandPaletteOpen, setCommandPaletteOpen] = (0, import_react12.useState)(false);
     const [hideUi, setHideUi] = (0, import_react12.useState)(false);
     const [contextMenu, setContextMenu] = (0, import_react12.useState)(null);
     const [showMinimap, setShowMinimap] = (0, import_react12.useState)(true);
     const [snapEnabled, setSnapEnabled] = (0, import_react12.useState)(true);
     const [pendingBoardSwitch, setPendingBoardSwitch] = (0, import_react12.useState)(null);
+    const [shiftHeld, setShiftHeld] = (0, import_react12.useState)(false);
+    const [hoverWorldPos, setHoverWorldPos] = (0, import_react12.useState)(null);
+    const [dragPreview, setDragPreview] = (0, import_react12.useState)(null);
     const selectTool = (0, import_react12.useCallback)((tool) => {
       const active = document.activeElement;
       if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.closest(".sb-node")) {
@@ -21198,6 +21436,7 @@
       }
       setActiveTool(tool);
       beginEditNodeRef.current(null);
+      lastBrushAnchorRef.current = null;
       if (tool !== "select" && tool !== "hand") {
         setSelectedIds(/* @__PURE__ */ new Set());
         setCroppingId(null);
@@ -21242,6 +21481,17 @@
     const mountViewTypeRef = (0, import_react12.useRef)(void 0);
     const savingInFlightRef = (0, import_react12.useRef)(null);
     const internalClipboardRef = (0, import_react12.useRef)(null);
+    const pointerStagePosRef = (0, import_react12.useRef)(null);
+    const lastBrushAnchorRef = (0, import_react12.useRef)(null);
+    const draggingLibraryAssetRef = (0, import_react12.useRef)(null);
+    const activeShapeDrawingRef = (0, import_react12.useRef)(false);
+    const resolvePasteWorld = (0, import_react12.useCallback)(() => {
+      const pos = pointerStagePosRef.current;
+      if (pos) {
+        return screenToWorld(viewportRef.current, pos.x, pos.y);
+      }
+      return screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
+    }, [stageSize.height, stageSize.width]);
     const showToast = (0, import_react12.useCallback)((msg) => {
       setToastMessage(msg);
     }, []);
@@ -21277,6 +21527,7 @@
       setLoadingBoard(true);
       setSelectedIds(/* @__PURE__ */ new Set());
       setCroppingId(null);
+      lastBrushAnchorRef.current = null;
       try {
         const res = await hostBridge.invokeCommand("board.load", { assetId });
         revokeAllBlobs(embeddedBlobsRef.current);
@@ -21565,28 +21816,16 @@
     const insertLinkedAssets = (0, import_react12.useCallback)((assetsToInsert, centerWorld) => {
       if (assetsToInsert.length === 0) return;
       const origin = centerWorld ?? screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
-      const cols = Math.max(1, Math.ceil(Math.sqrt(assetsToInsert.length)));
-      const cellW = 320;
-      const gap = 24;
-      const startX = origin.x - (Math.min(cols, assetsToInsert.length) * (cellW + gap) - gap) / 2;
-      let cursorY = origin.y - 160;
-      let rowMaxH = 0;
+      const slots = computeLinkedInsertSlots(assetsToInsert, origin);
       let z = nextZ(itemsRef.current);
       const created = [];
       const nextLinked = { ...linkedAssets };
-      assetsToInsert.forEach((asset, idx) => {
+      slots.forEach(({ asset, bounds }) => {
         nextLinked[asset.assetId] = asset;
-        const col = idx % cols;
-        if (col === 0 && idx > 0) {
-          cursorY += rowMaxH + gap;
-          rowMaxH = 0;
-        }
-        const ratio = asset.width && asset.height ? asset.width / asset.height : 16 / 10;
-        const w = 300;
-        const h = Math.max(120, Math.min(480, Math.round(w / ratio)));
-        rowMaxH = Math.max(rowMaxH, h);
-        const x = startX + col * (cellW + gap);
-        const y = cursorY;
+        const x = bounds.minX;
+        const y = bounds.minY;
+        const w = bounds.width;
+        const h = bounds.height;
         const now = (/* @__PURE__ */ new Date()).toISOString();
         if (asset.mediaType === "audio") {
           created.push({
@@ -21694,16 +21933,16 @@
           isNew: true
         };
         const now = (/* @__PURE__ */ new Date()).toISOString();
-        const x = origin.x - 150 + i % 3 * 320;
-        const y = origin.y - 120 + Math.floor(i / 3) * 240;
-        if (mimeType.startsWith("audio/")) {
+        const mediaKind = mimeType.startsWith("audio/") ? "audio" : mimeType.startsWith("video/") ? "video" : "image";
+        const { x, y, w, h } = computeExternalFileBounds(mediaFiles.length, i, origin, mediaKind);
+        if (mediaKind === "audio") {
           created.push({
             id: crypto.randomUUID(),
             kind: "audio",
             x,
             y,
-            w: 360,
-            h: 78,
+            w,
+            h,
             rotation: 0,
             opacity: 1,
             muted: false,
@@ -21713,14 +21952,14 @@
             zIndex: z++,
             createdAt: now
           });
-        } else if (mimeType.startsWith("video/")) {
+        } else if (mediaKind === "video") {
           created.push({
             id: crypto.randomUUID(),
             kind: "video",
             x,
             y,
-            w: 320,
-            h: 200,
+            w,
+            h,
             rotation: 0,
             opacity: 1,
             posterTime: 0,
@@ -21737,8 +21976,8 @@
             kind: "image",
             x,
             y,
-            w: 300,
-            h: 220,
+            w,
+            h,
             rotation: 0,
             opacity: 1,
             flipX: false,
@@ -21889,11 +22128,20 @@
         };
       }).catch(() => void 0);
     }, [selectedIds]);
-    const pasteInternalClipboard = (0, import_react12.useCallback)(() => {
+    const pasteInternalClipboard = (0, import_react12.useCallback)((targetWorld) => {
       const buf = internalClipboardRef.current;
       if (!buf || buf.items.length === 0) return false;
       const z = nextZ(itemsRef.current);
-      const clones = cloneItemsBatchWithOffset(buf.items, 24, 24, z);
+      let dx = 24;
+      let dy = 24;
+      if (targetWorld) {
+        const bounds = getCombinedBounds(buf.items);
+        if (bounds) {
+          dx = Math.round(targetWorld.x - (bounds.minX + bounds.maxX) / 2);
+          dy = Math.round(targetWorld.y - (bounds.minY + bounds.maxY) / 2);
+        }
+      }
+      const clones = cloneItemsBatchWithOffset(buf.items, dx, dy, z);
       commitItems([...itemsRef.current, ...clones], true);
       setSelectedIds(new Set(clones.map((c) => c.id)));
       internalClipboardRef.current = { ...buf, items: clones };
@@ -21941,6 +22189,7 @@
         e.preventDefault();
         const files = e.clipboardData ? Array.from(e.clipboardData.files) : [];
         const text = e.clipboardData?.getData("text/plain") ?? "";
+        const targetWorld = resolvePasteWorld();
         void (async () => {
           try {
             const clip = await hostBridge.invokeCommand("board.paste-clipboard");
@@ -21948,58 +22197,68 @@
             const internal = internalClipboardRef.current;
             if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
               if (files.length > 0) {
-                await insertExternalFiles(files);
+                await insertExternalFiles(files, targetWorld);
                 return;
               }
-              if (pasteInternalClipboard()) return;
+              if (pasteInternalClipboard(targetWorld)) return;
             }
             if (clip.assets && clip.assets.length > 0) {
-              insertLinkedAssets(clip.assets);
+              insertLinkedAssets(clip.assets, targetWorld);
               showToast(translate(locale, "pasteAssetsToast", { count: clip.assets.length }));
               return;
             }
             if (files.length > 0) {
-              await insertExternalFiles(files);
+              await insertExternalFiles(files, targetWorld);
               return;
             }
             const converted = externalClipboardFilesToFiles(clip.externalFiles);
             if (converted.length > 0) {
-              await insertExternalFiles(converted);
+              await insertExternalFiles(converted, targetWorld);
               return;
             }
-            if (pasteInternalClipboard()) return;
+            if (pasteInternalClipboard(targetWorld)) return;
           } catch {
             if (files.length > 0) {
-              await insertExternalFiles(files);
+              await insertExternalFiles(files, targetWorld);
               return;
             }
-            if (pasteInternalClipboard()) return;
+            if (pasteInternalClipboard(targetWorld)) return;
           }
           if (text.trim().length > 0) {
-            const center = screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
-            const note = {
+            const pastedText = text.trim();
+            const w = Math.max(220, Math.min(480, Math.ceil(fontSize * 12)));
+            const h = Math.max(40, Math.ceil(fontSize * 1.4) + 12);
+            const txtNode = {
               id: crypto.randomUUID(),
-              kind: "sticky",
-              x: center.x - 110,
-              y: center.y - 80,
-              w: 220,
-              h: 160,
-              text: text.trim(),
-              colorTheme: "yellow",
-              fontSize: 15,
+              kind: "text",
+              x: Math.round(targetWorld.x - w / 2),
+              y: Math.round(targetWorld.y - h / 2),
+              w,
+              h,
+              text: pastedText,
+              fontSize,
+              fontWeight: textStyle.fontWeight,
+              fontStyle: textStyle.fontStyle,
+              textDecoration: textStyle.textDecoration,
+              fontFamily: textStyle.fontFamily,
+              align: textStyle.align,
+              color: strokeColor,
+              ...textStyle.strokeWidth > 0 ? { strokeColor: textStyle.strokeColor, strokeWidth: textStyle.strokeWidth } : {},
+              showBackground: false,
               zIndex: nextZ(itemsRef.current),
               createdAt: (/* @__PURE__ */ new Date()).toISOString()
             };
-            commitItems([...itemsRef.current, note], true);
-            setSelectedIds(/* @__PURE__ */ new Set([note.id]));
+            commitItems([...itemsRef.current, txtNode], true);
+            setSelectedIds(/* @__PURE__ */ new Set([txtNode.id]));
           }
         })();
       };
       window.addEventListener("paste", onPaste);
       return () => window.removeEventListener("paste", onPaste);
-    }, [commitItems, insertExternalFiles, insertLinkedAssets, locale, pasteInternalClipboard, showToast, stageSize.height, stageSize.width]);
+    }, [commitItems, fontSize, insertExternalFiles, insertLinkedAssets, locale, pasteInternalClipboard, resolvePasteWorld, showToast, strokeColor, textStyle]);
     (0, import_react12.useEffect)(() => {
       const onKeyDown = (e) => {
+        if (e.key === "Shift") setShiftHeld(true);
         const mod = e.metaKey || e.ctrlKey;
         if (mod && e.key.toLowerCase() === "s") {
           e.preventDefault();
@@ -22019,9 +22278,9 @@
         if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
           return;
         }
-        if (mod && !e.altKey && !e.shiftKey && e.code === "Backslash" && mountViewTypeRef.current !== "format-viewer") {
+        if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
           e.preventDefault();
-          setSidebarOpen((v) => !v);
+          hostBridge.toggleHostSidePanels();
           return;
         }
         const toolShortcut = !mod && !e.altKey && !e.shiftKey && !e.isComposing && !commandPaletteOpen && !pendingBoardSwitch ? TOOL_SHORTCUT_BY_CODE[e.code] : void 0;
@@ -22039,7 +22298,9 @@
         }
         if (e.code === "Space") {
           e.preventDefault();
-          setSpaceHeld(true);
+          if (!activeShapeDrawingRef.current) {
+            setSpaceHeld(true);
+          }
           return;
         }
         if (mod && e.key.toLowerCase() === "c" && selectedIds.size > 0) {
@@ -22059,6 +22320,7 @@
         }
         if (mod && e.key.toLowerCase() === "v") {
           const keyDownAt = Date.now();
+          const targetWorld = resolvePasteWorld();
           window.setTimeout(() => {
             if (nativePasteHandledRef.current >= keyDownAt - 10) return;
             if (!boardDocRef.current) return;
@@ -22066,28 +22328,29 @@
               const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(",") || null;
               const internal = internalClipboardRef.current;
               if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-                pasteInternalClipboard();
+                pasteInternalClipboard(targetWorld);
                 return;
               }
               if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets);
+                insertLinkedAssets(clip.assets, targetWorld);
                 showToast(translate(localeRef.current, "pasteAssetsToast", { count: clip.assets.length }));
               } else {
                 const converted = externalClipboardFilesToFiles(clip.externalFiles);
                 if (converted.length > 0) {
-                  await insertExternalFiles(converted);
+                  await insertExternalFiles(converted, targetWorld);
                 } else {
-                  pasteInternalClipboard();
+                  pasteInternalClipboard(targetWorld);
                 }
               }
             }).catch(() => {
-              pasteInternalClipboard();
+              pasteInternalClipboard(targetWorld);
             });
           }, 40);
           return;
         }
         if (mod && e.key.toLowerCase() === "z") {
           e.preventDefault();
+          lastBrushAnchorRef.current = null;
           setHistory((prev) => {
             const canChange = e.shiftKey ? prev.future.length > 0 : prev.past.length > 0;
             if (!canChange) return prev;
@@ -22124,12 +22387,37 @@
           e.preventDefault();
           const remaining = itemsRef.current.filter((it) => !selectedIds.has(it.id) || it.locked);
           if (remaining.length !== itemsRef.current.length) {
+            lastBrushAnchorRef.current = null;
             commitItems(remaining, true);
+            setSelectedIds(/* @__PURE__ */ new Set());
           }
-          setSelectedIds(/* @__PURE__ */ new Set());
           return;
         }
+        if (!mod && !e.altKey && selectedIds.size > 0) {
+          const delta = computeArrowNudgeDelta(e.key, e.shiftKey);
+          if (delta) {
+            e.preventDefault();
+            const currentItems = itemsRef.current;
+            const moveIds = filterUnlockedSelectionIds(currentItems, selectedIds);
+            for (const id of [...moveIds]) {
+              const owner = currentItems.find((it) => it.id === id);
+              if (owner?.kind !== "frame") continue;
+              for (const candidate of currentItems) {
+                if (candidate.id === owner.id || candidate.locked || candidate.hidden) continue;
+                if (candidate.frameId === owner.id) {
+                  moveIds.add(candidate.id);
+                }
+              }
+            }
+            if (moveIds.size > 0) {
+              const next = currentItems.map((it) => moveIds.has(it.id) ? moveItemBy(it, delta.dx, delta.dy) : it);
+              commitItems(next, true);
+            }
+            return;
+          }
+        }
         if (e.key === "Escape") {
+          lastBrushAnchorRef.current = null;
           if (pendingBoardSwitch) {
             setPendingBoardSwitch(null);
             return;
@@ -22145,9 +22433,15 @@
         }
       };
       const onKeyUp = (e) => {
+        if (e.key === "Shift") setShiftHeld(false);
         if (e.code === "Space") setSpaceHeld(false);
       };
-      const onWindowBlur = () => setSpaceHeld(false);
+      const onWindowBlur = () => {
+        setSpaceHeld(false);
+        setShiftHeld(false);
+        setDragPreview(null);
+        draggingLibraryAssetRef.current = null;
+      };
       window.addEventListener("keydown", onKeyDown);
       window.addEventListener("keyup", onKeyUp);
       window.addEventListener("blur", onWindowBlur);
@@ -22156,21 +22450,20 @@
         window.removeEventListener("keyup", onKeyUp);
         window.removeEventListener("blur", onWindowBlur);
       };
-    }, [commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, pendingBoardSwitch, saveBoard, selectTool, selectedIds, showToast, stageSize.height, stageSize.width]);
+    }, [commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showToast, stageSize.height, stageSize.width]);
     (0, import_react12.useEffect)(() => {
       const el = stageRef.current;
       if (!el) return;
       const onWheel = (e) => {
+        e.preventDefault();
         const rect = el.getBoundingClientRect();
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
-        if (e.ctrlKey || e.metaKey || e.altKey) {
-          e.preventDefault();
-          const factor = Math.exp(-e.deltaY * 8e-3);
-          setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
-        } else {
-          setViewport((vp) => ({ ...vp, x: vp.x - e.deltaX, y: vp.y - e.deltaY }));
-        }
+        const rawDelta = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
+        const clamped = Math.max(-240, Math.min(240, rawDelta));
+        const sensitivity = e.ctrlKey ? 8e-3 : 18e-4;
+        const factor = Math.exp(-clamped * sensitivity);
+        setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
       };
       el.addEventListener("wheel", onWheel, { passive: false });
       return () => el.removeEventListener("wheel", onWheel);
@@ -22188,6 +22481,7 @@
         const startVp = viewportRef.current;
         const startX = e.clientX;
         const startY = e.clientY;
+        document.body.style.cursor = "grabbing";
         const onMove = (ev) => {
           setViewport({
             ...startVp,
@@ -22196,6 +22490,7 @@
           });
         };
         const onUp = () => {
+          document.body.style.cursor = "";
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
         };
@@ -22243,15 +22538,21 @@
         return;
       }
       if (activeTool === "pen" || activeTool === "highlighter") {
+        const priorAnchor = e.shiftKey && lastBrushAnchorRef.current?.tool === activeTool ? lastBrushAnchorRef.current.point : null;
         const straightLineMode = e.shiftKey;
+        const strokeColorVal = strokeColor;
+        const strokeWidthVal = activeTool === "highlighter" ? Math.max(12, strokeWidth * 3) : strokeWidth;
+        const strokeOpacityVal = activeTool === "highlighter" ? 0.42 : 1;
+        const initialPoints = priorAnchor ? [priorAnchor, [world.x, world.y]] : [[world.x, world.y]];
         const stroke = {
           id: crypto.randomUUID(),
           kind: "stroke",
           tool: activeTool,
-          points: [[world.x, world.y]],
-          color: strokeColor,
-          strokeWidth: activeTool === "highlighter" ? Math.max(12, strokeWidth * 3) : strokeWidth,
-          opacity: activeTool === "highlighter" ? 0.42 : 1,
+          points: initialPoints,
+          color: strokeColorVal,
+          strokeWidth: strokeWidthVal,
+          opacity: strokeOpacityVal,
+          ...straightLineMode ? { linear: true } : {},
           zIndex: nextZ(itemsRef.current),
           createdAt: (/* @__PURE__ */ new Date()).toISOString()
         };
@@ -22260,8 +22561,9 @@
         const onMove = (ev) => {
           const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
           if (straightLineMode) {
-            if (Math.hypot(pt.x - world.x, pt.y - world.y) >= 2) {
-              current = { ...current, points: [[world.x, world.y], [pt.x, pt.y]] };
+            const originPt = priorAnchor ?? [world.x, world.y];
+            if (priorAnchor || Math.hypot(pt.x - originPt[0], pt.y - originPt[1]) >= 2) {
+              current = { ...current, linear: true, points: [originPt, [pt.x, pt.y]] };
               setDraftStroke(current);
             }
             return;
@@ -22276,8 +22578,22 @@
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
           setDraftStroke(null);
-          if (current.points.length >= 2) {
-            commitItems([...itemsRef.current, current], true);
+          const endPt = current.points[current.points.length - 1];
+          if (current.points.length >= 2 && endPt) {
+            const prevItems = itemsRef.current;
+            const tail = prevItems[prevItems.length - 1];
+            const tailLastPt = tail?.kind === "stroke" ? tail.points[tail.points.length - 1] : void 0;
+            if (priorAnchor && tail?.kind === "stroke" && !tail.locked && tail.linear && tail.tool === current.tool && tail.color === current.color && tail.strokeWidth === current.strokeWidth && tail.opacity === current.opacity && tailLastPt && tailLastPt[0] === priorAnchor[0] && tailLastPt[1] === priorAnchor[1]) {
+              const extended = { ...tail, points: [...tail.points, endPt] };
+              commitItems([...prevItems.slice(0, -1), extended], true);
+            } else {
+              commitItems([...prevItems, current], true);
+            }
+            lastBrushAnchorRef.current = { point: endPt, tool: activeTool };
+            setHoverWorldPos({ x: endPt[0], y: endPt[1] });
+          } else if (straightLineMode) {
+            lastBrushAnchorRef.current = { point: [world.x, world.y], tool: activeTool };
+            setHoverWorldPos({ x: world.x, y: world.y });
           }
         };
         window.addEventListener("mousemove", onMove);
@@ -22285,6 +22601,10 @@
         return;
       }
       if (activeTool === "line" || activeTool === "rect" || activeTool === "ellipse") {
+        let anchor = { x: world.x, y: world.y };
+        let lastPt = { x: world.x, y: world.y };
+        let spaceReposition = false;
+        activeShapeDrawingRef.current = true;
         const shape = {
           id: crypto.randomUUID(),
           kind: "shape",
@@ -22304,36 +22624,78 @@
         };
         let current = shape;
         setDraftShape(current);
+        const onShapeKeyDown = (ke) => {
+          if (ke.code === "Space") {
+            ke.preventDefault();
+            spaceReposition = true;
+          }
+        };
+        const onShapeKeyUp = (ke) => {
+          if (ke.code === "Space") spaceReposition = false;
+        };
         const onMove = (ev) => {
           const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
-          let dx = pt.x - shape.x;
-          let dy = pt.y - shape.y;
-          if (ev.shiftKey && activeTool === "line") {
-            const angle = Math.atan2(dy, dx);
-            const snappedAngle = Math.round(angle / (Math.PI / 12)) * (Math.PI / 12);
-            const dist = Math.hypot(dx, dy);
-            dx = Math.cos(snappedAngle) * dist;
-            dy = Math.sin(snappedAngle) * dist;
+          if (spaceReposition) {
+            const shiftX = pt.x - lastPt.x;
+            const shiftY = pt.y - lastPt.y;
+            anchor = { x: anchor.x + shiftX, y: anchor.y + shiftY };
+            current = {
+              ...current,
+              x: current.x + shiftX,
+              y: current.y + shiftY,
+              ...current.controlPoint ? { controlPoint: { x: current.controlPoint.x + shiftX, y: current.controlPoint.y + shiftY } } : {}
+            };
+            lastPt = pt;
+            setDraftShape(current);
+            return;
           }
-          current = {
-            ...current,
-            w: dx,
-            h: dy,
-            ...activeTool === "line" && lineCurved && Math.hypot(dx, dy) >= 6 ? { controlPoint: defaultCurveControlPoint(shape.x, shape.y, shape.x + dx, shape.y + dy) } : { controlPoint: void 0 }
-          };
+          lastPt = pt;
+          if (activeTool === "line") {
+            const seg = computeModifiedLineSegment(anchor, pt, {
+              snapAngle: ev.shiftKey,
+              fromCenter: ev.altKey
+            });
+            current = {
+              ...current,
+              x: seg.x1,
+              y: seg.y1,
+              w: seg.dx,
+              h: seg.dy,
+              controlPoint: void 0
+            };
+          } else {
+            const box = computeModifiedBoxDraw(anchor, pt, {
+              constrainAspect: ev.shiftKey,
+              fromCenter: ev.altKey
+            });
+            current = {
+              ...current,
+              x: box.x,
+              y: box.y,
+              w: box.w,
+              h: box.h,
+              controlPoint: void 0
+            };
+          }
           setDraftShape(current);
         };
         const onUp = () => {
+          activeShapeDrawingRef.current = false;
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
+          window.removeEventListener("keydown", onShapeKeyDown);
+          window.removeEventListener("keyup", onShapeKeyUp);
           setDraftShape(null);
-          if (Math.hypot(current.w, current.h) >= 6) {
+          const createdSizeOk = activeTool === "line" ? Math.hypot(current.w, current.h) >= 6 : (current.w >= 4 || current.h >= 4) && Math.hypot(current.w, current.h) >= 6;
+          if (createdSizeOk) {
             commitItems([...itemsRef.current, current], true);
             setSelectedIds(/* @__PURE__ */ new Set([current.id]));
           }
         };
         window.addEventListener("mousemove", onMove);
         window.addEventListener("mouseup", onUp);
+        window.addEventListener("keydown", onShapeKeyDown);
+        window.addEventListener("keyup", onShapeKeyUp);
         return;
       }
       if (activeTool === "connector") {
@@ -22425,35 +22787,6 @@
         window.addEventListener("mouseup", onUp);
         return;
       }
-      if (activeTool === "sticky") {
-        const wasEditing = Boolean(editingNodeIdRef.current);
-        const activeEl = document.activeElement;
-        if (activeEl && (activeEl.tagName === "TEXTAREA" || activeEl.tagName === "INPUT") && activeEl.closest(".sb-node")) {
-          activeEl.blur();
-        }
-        e.preventDefault();
-        if (wasEditing || editingNodeIdRef.current) {
-          beginEditNode(null);
-          return;
-        }
-        const note = {
-          id: crypto.randomUUID(),
-          kind: "sticky",
-          x: world.x - 100,
-          y: world.y - 80,
-          w: 200,
-          h: 160,
-          text: "",
-          colorTheme: "yellow",
-          fontSize,
-          zIndex: nextZ(itemsRef.current),
-          createdAt: (/* @__PURE__ */ new Date()).toISOString()
-        };
-        commitItems([...itemsRef.current, note], true);
-        setSelectedIds(/* @__PURE__ */ new Set([note.id]));
-        beginEditNode(note.id);
-        return;
-      }
       if (activeTool === "text") {
         const wasEditing = Boolean(editingNodeIdRef.current);
         const activeEl = document.activeElement;
@@ -22499,7 +22832,10 @@
           activeEl.blur();
         }
         e.preventDefault();
-        const startW = world;
+        let startW = world;
+        let lastPt = world;
+        let spaceReposition = false;
+        activeShapeDrawingRef.current = true;
         let box = {
           minX: startW.x,
           minY: startW.y,
@@ -22509,18 +22845,54 @@
           height: 0
         };
         setDraftFrame(box);
+        const onFrameKeyDown = (ke) => {
+          if (ke.code === "Space") {
+            ke.preventDefault();
+            spaceReposition = true;
+          }
+        };
+        const onFrameKeyUp = (ke) => {
+          if (ke.code === "Space") spaceReposition = false;
+        };
         const onMove = (ev) => {
           const cur = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
-          const minX = Math.min(startW.x, cur.x);
-          const minY = Math.min(startW.y, cur.y);
-          const maxX = Math.max(startW.x, cur.x);
-          const maxY = Math.max(startW.y, cur.y);
-          box = { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+          if (spaceReposition) {
+            const shiftX = cur.x - lastPt.x;
+            const shiftY = cur.y - lastPt.y;
+            startW = { x: startW.x + shiftX, y: startW.y + shiftY };
+            box = {
+              minX: box.minX + shiftX,
+              minY: box.minY + shiftY,
+              maxX: box.maxX + shiftX,
+              maxY: box.maxY + shiftY,
+              width: box.width,
+              height: box.height
+            };
+            lastPt = cur;
+            setDraftFrame(box);
+            return;
+          }
+          lastPt = cur;
+          const rectBox = computeModifiedBoxDraw(startW, cur, {
+            constrainAspect: ev.shiftKey,
+            fromCenter: ev.altKey
+          });
+          box = {
+            minX: rectBox.x,
+            minY: rectBox.y,
+            maxX: rectBox.x + rectBox.w,
+            maxY: rectBox.y + rectBox.h,
+            width: rectBox.w,
+            height: rectBox.h
+          };
           setDraftFrame(box);
         };
         const onUp = () => {
+          activeShapeDrawingRef.current = false;
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
+          window.removeEventListener("keydown", onFrameKeyDown);
+          window.removeEventListener("keyup", onFrameKeyUp);
           setDraftFrame(null);
           const hasDragSize = box.width >= 24 && box.height >= 24;
           const frame = {
@@ -22544,7 +22916,7 @@
       }
     };
     const handleNodePointerDown = (0, import_react12.useCallback)((e, item) => {
-      if (spaceHeld || activeTool === "hand") return;
+      if (e.button !== 0 || spaceHeld || activeTool === "hand") return;
       e.stopPropagation();
       if (activeTool === "eraser") {
         return;
@@ -22575,16 +22947,16 @@
         beginEditNode(item.id);
         return;
       }
-      const dragIds = new Set(nextSelected);
+      const baseItems = itemsRef.current;
+      const dragIds = filterUnlockedSelectionIds(baseItems, nextSelected);
       if (item.kind === "frame") {
-        for (const candidate of itemsRef.current) {
+        for (const candidate of baseItems) {
           if (candidate.id === item.id || candidate.locked || candidate.hidden) continue;
           if (candidate.frameId === item.id) {
             dragIds.add(candidate.id);
           }
         }
       }
-      const baseItems = itemsRef.current;
       const movingItems = baseItems.filter((it) => dragIds.has(it.id));
       const staticItems = baseItems.filter((it) => !dragIds.has(it.id));
       const baseBounds = getCombinedBounds(movingItems);
@@ -22592,9 +22964,10 @@
       const startY = e.clientY;
       let moved = false;
       const onMove = (ev) => {
-        let dx = (ev.clientX - startX) / viewportRef.current.zoom;
-        let dy = (ev.clientY - startY) / viewportRef.current.zoom;
-        if (Math.hypot(dx, dy) > 1) moved = true;
+        const rawDx = (ev.clientX - startX) / viewportRef.current.zoom;
+        const rawDy = (ev.clientY - startY) / viewportRef.current.zoom;
+        if (Math.hypot(rawDx, rawDy) > 1) moved = true;
+        let { dx, dy } = constrainDragDeltaAxis(rawDx, rawDy, moved && ev.shiftKey);
         if (snapEnabled && baseBounds) {
           const shiftedBounds = {
             minX: baseBounds.minX + dx,
@@ -22657,30 +23030,29 @@
         const safeZoom = Math.max(0.05, viewportRef.current.zoom || 1);
         const dx = (ev.clientX - startX) / safeZoom;
         const dy = (ev.clientY - startY) / safeZoom;
-        let minX = origBounds.minX;
-        let minY = origBounds.minY;
-        let maxX = origBounds.maxX;
-        let maxY = origBounds.maxY;
-        if (handle.includes("e")) maxX = Math.max(minX + minSize, origBounds.maxX + dx);
-        if (handle.includes("s")) maxY = Math.max(minY + minSize, origBounds.maxY + dy);
-        if (handle.includes("w")) minX = Math.min(maxX - minSize, origBounds.minX + dx);
-        if (handle.includes("n")) minY = Math.min(maxY - minSize, origBounds.minY + dy);
-        if (ev.shiftKey && origBounds.height > 0) {
-          const ratio = origBounds.width / origBounds.height;
-          const nextW = maxX - minX;
-          const nextH = nextW / Math.max(0.05, ratio);
-          if (handle.includes("n")) minY = maxY - Math.max(minSize, nextH);
-          else maxY = minY + Math.max(minSize, nextH);
-        }
+        const box = computeModifiedResizeBox(
+          {
+            x: origBounds.minX,
+            y: origBounds.minY,
+            w: Math.max(1, origBounds.width),
+            h: Math.max(1, origBounds.height)
+          },
+          handle,
+          dx,
+          dy,
+          minSize,
+          minSize,
+          { keepAspect: ev.shiftKey, fromCenter: ev.altKey }
+        );
         const next = baseItems.map((it) => {
           if (it.id !== item.id) return it;
           if (it.kind === "shape") {
             return {
               ...it,
-              x: minX,
-              y: minY,
-              w: maxX - minX,
-              h: maxY - minY
+              x: box.x,
+              y: box.y,
+              w: box.w,
+              h: box.h
             };
           }
           if (it.kind === "stroke") {
@@ -22689,10 +23061,10 @@
             const origInnerMinY = origBounds.minY + pad;
             const origInnerW = Math.max(1, origBounds.width - pad * 2);
             const origInnerH = Math.max(1, origBounds.height - pad * 2);
-            const newInnerMinX = minX + pad;
-            const newInnerMinY = minY + pad;
-            const newInnerW = Math.max(4, maxX - minX - pad * 2);
-            const newInnerH = Math.max(4, maxY - minY - pad * 2);
+            const newInnerMinX = box.x + pad;
+            const newInnerMinY = box.y + pad;
+            const newInnerW = Math.max(4, box.w - pad * 2);
+            const newInnerH = Math.max(4, box.h - pad * 2);
             return {
               ...it,
               points: it.points.map(([px, py]) => [
@@ -22871,44 +23243,16 @@
           setHistory((prev) => ({ ...prev, present: next2 }));
           return;
         }
-        let x = orig.x;
-        let y = orig.y;
-        let w = orig.w;
-        let h = orig.h;
-        const keepRatio = (item.kind === "image" || item.kind === "video") && !ev.shiftKey;
+        const keepRatio = item.kind === "image" || item.kind === "video" ? !ev.shiftKey : ev.shiftKey;
         const ratio = Math.max(0.05, orig.w / Math.max(1, orig.h));
-        if (handle.includes("e")) w = Math.max(minW, orig.w + dx);
-        if (handle.includes("s")) h = Math.max(minH, orig.h + dy);
-        if (handle.includes("w")) {
-          w = Math.max(minW, orig.w - dx);
-          x = orig.x + (orig.w - w);
-        }
-        if (handle.includes("n")) {
-          h = Math.max(minH, orig.h - dy);
-          y = orig.y + (orig.h - h);
-        }
-        if (keepRatio) {
-          const horizScale = Math.abs(dx) / Math.max(1, orig.w);
-          const vertScale = Math.abs(dy) / Math.max(1, orig.h);
-          const useHeightPrimary = !handle.includes("e") && !handle.includes("w") ? true : (handle.includes("n") || handle.includes("s")) && vertScale > horizScale;
-          if (useHeightPrimary) {
-            w = Math.max(minW, h * ratio);
-            h = w / ratio;
-          } else {
-            h = Math.max(minH, w / ratio);
-            w = h * ratio;
-          }
-          if (h < minH) {
-            h = minH;
-            w = h * ratio;
-          }
-          if (w < minW) {
-            w = minW;
-            h = w / ratio;
-          }
-          if (handle.includes("w")) x = orig.x + (orig.w - w);
-          if (handle.includes("n")) y = orig.y + (orig.h - h);
-        }
+        const resized = computeModifiedResizeBox(orig, handle, dx, dy, minW, minH, {
+          keepAspect: keepRatio,
+          fromCenter: ev.altKey
+        });
+        let x = resized.x;
+        let y = resized.y;
+        let w = resized.w;
+        let h = resized.h;
         if (snapEnabled) {
           const otherItems = baseItems.filter((it) => it.id !== item.id && !it.hidden);
           const snap = computeResizeSnap(
@@ -22953,6 +23297,9 @@
       window.addEventListener("mouseup", onUp);
     }, [croppingId, snapEnabled]);
     const handleDrop = (e) => {
+      setDragPreview(null);
+      const draggingAsset = draggingLibraryAssetRef.current;
+      draggingLibraryAssetRef.current = null;
       if (!stageRef.current || !boardDoc) return;
       e.preventDefault();
       const rect = stageRef.current.getBoundingClientRect();
@@ -22965,6 +23312,10 @@
           return;
         } catch {
         }
+      }
+      if (draggingAsset && e.dataTransfer.files.length === 0) {
+        insertLinkedAssets([draggingAsset], world);
+        return;
       }
       const files = Array.from(e.dataTransfer.files);
       if (files.length > 0) {
@@ -23154,16 +23505,17 @@
         run: () => setSnapEnabled((v) => !v)
       },
       {
+        id: "toggle-host-sidebars",
+        label: translate(locale, "toggleHostSidebars"),
+        shortcut: IS_MAC ? "\u2318B" : "Ctrl+B",
+        icon: "side-panels",
+        run: () => hostBridge.toggleHostSidePanels()
+      },
+      {
         id: "tool-line",
         label: translate(locale, "toolLine"),
         icon: "line",
         run: () => selectTool("line")
-      },
-      {
-        id: "tool-sticky",
-        label: translate(locale, "toolSticky"),
-        icon: "sticky",
-        run: () => selectTool("sticky")
       },
       {
         id: "tool-text",
@@ -23297,6 +23649,7 @@
           if (entries.length > 0) entries.push({ id: "sep-single", kind: "separator" });
         }
         const allLocked = sel.every((it) => it.locked);
+        const hasUnlocked = sel.some((it) => !it.locked);
         entries.push(
           {
             id: "ctx-front",
@@ -23316,23 +23669,26 @@
             icon: allLocked ? "unlock" : "lock",
             onSelect: () => commitItems(items.map((it) => activeIds.has(it.id) ? { ...it, locked: !allLocked } : it), true)
           },
-          { id: "sep-del", kind: "separator" },
-          {
-            id: "ctx-delete",
-            label: translate(locale, "deleteLabel"),
-            icon: "trash",
-            danger: true,
-            onSelect: () => {
-              const remaining = items.filter((it) => !activeIds.has(it.id) || it.locked);
-              if (remaining.length !== items.length) {
-                commitItems(remaining, true);
+          ...hasUnlocked ? [
+            { id: "sep-del", kind: "separator" },
+            {
+              id: "ctx-delete",
+              label: translate(locale, "deleteLabel"),
+              icon: "trash",
+              danger: true,
+              onSelect: () => {
+                const remaining = items.filter((it) => !activeIds.has(it.id) || it.locked);
+                if (remaining.length !== items.length) {
+                  commitItems(remaining, true);
+                }
+                setSelectedIds(/* @__PURE__ */ new Set());
               }
-              setSelectedIds(/* @__PURE__ */ new Set());
             }
-          }
+          ] : []
         );
         return entries;
       }
+      const menuPasteWorld = contextMenu.world;
       return [
         {
           id: "ctx-paste",
@@ -23344,22 +23700,22 @@
               const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(",") || null;
               const internal = internalClipboardRef.current;
               if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-                pasteInternalClipboard();
+                pasteInternalClipboard(menuPasteWorld);
                 return;
               }
               if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets);
+                insertLinkedAssets(clip.assets, menuPasteWorld);
                 showToast(translate(locale, "pasteAssetsToast", { count: clip.assets.length }));
               } else {
                 const converted = externalClipboardFilesToFiles(clip.externalFiles);
                 if (converted.length > 0) {
-                  await insertExternalFiles(converted);
+                  await insertExternalFiles(converted, menuPasteWorld);
                 } else {
-                  pasteInternalClipboard();
+                  pasteInternalClipboard(menuPasteWorld);
                 }
               }
             }).catch(() => {
-              pasteInternalClipboard();
+              pasteInternalClipboard(menuPasteWorld);
             });
           }
         },
@@ -23392,16 +23748,14 @@
           icon: "export",
           onSelect: () => setExportModalOpen(true)
         },
-        ...isSidebarMode ? [
-          { id: "sep-sidebar", kind: "separator" },
-          {
-            id: "ctx-toggle-sidebar",
-            icon: sidebarOpen ? "panel-left-close" : "sidebar",
-            label: translate(locale, sidebarOpen ? "collapseSidebar" : "expandSidebar"),
-            shortcut: IS_MAC ? "\u2318\\" : "Ctrl+\\",
-            onSelect: () => setSidebarOpen((v) => !v)
-          }
-        ] : []
+        { id: "sep-sidebar", kind: "separator" },
+        {
+          id: "ctx-toggle-host-sidebars",
+          icon: "side-panels",
+          label: translate(locale, "toggleHostSidebars"),
+          shortcut: IS_MAC ? "\u2318B" : "Ctrl+B",
+          onSelect: () => hostBridge.toggleHostSidePanels()
+        }
       ];
     }, [
       boardDoc,
@@ -23410,13 +23764,13 @@
       croppingId,
       handleExtractPalette,
       handleSaveEmbeddedToLibrary,
+      insertExternalFiles,
       insertLinkedAssets,
-      isSidebarMode,
       items,
       locale,
+      pasteInternalClipboard,
       selectedIds,
       showToast,
-      sidebarOpen,
       stageSize.height,
       stageSize.width,
       updateItem
@@ -23602,20 +23956,58 @@
           {
             className: `sb-stage is-pattern-${boardDoc?.background.pattern ?? "dots"} is-tool-${activeTool}${isDrawingTool ? " is-drawing-tool" : ""}${spaceHeld || activeTool === "hand" ? " is-panning" : ""}`,
             onContextMenu: (e) => {
-              if (!boardDoc) return;
+              if (!boardDoc || !stageRef.current) return;
               e.preventDefault();
+              const rect = stageRef.current.getBoundingClientRect();
+              const world = screenToWorld(viewportRef.current, e.clientX - rect.left, e.clientY - rect.top);
               const targetEl = e.target?.closest("[data-node-id]");
               const nodeId = targetEl?.getAttribute("data-node-id") ?? null;
               if (nodeId && !selectedIds.has(nodeId)) {
                 setSelectedIds(/* @__PURE__ */ new Set([nodeId]));
               }
-              setContextMenu({ x: e.clientX, y: e.clientY, nodeId });
+              setContextMenu({ x: e.clientX, y: e.clientY, world, nodeId });
+            },
+            onDragLeave: (e) => {
+              const related = e.relatedTarget;
+              if (!related || !e.currentTarget.contains(related)) {
+                setDragPreview(null);
+              }
             },
             onDragOver: (e) => {
-              if (boardDoc) e.preventDefault();
+              if (!boardDoc || !stageRef.current) return;
+              e.preventDefault();
+              const rect = stageRef.current.getBoundingClientRect();
+              const world = screenToWorld(viewportRef.current, e.clientX - rect.left, e.clientY - rect.top);
+              const asset = draggingLibraryAssetRef.current;
+              let externalCount = 0;
+              if (!asset && e.dataTransfer.types.includes("Files")) {
+                const itemsList = Array.from(e.dataTransfer.items ?? []).filter((it) => it.kind === "file");
+                externalCount = Math.max(1, itemsList.length);
+              }
+              if (asset || externalCount > 0) {
+                setDragPreview({ world, asset, externalCount });
+              }
             },
             onDrop: handleDrop,
             onMouseDown: handleStageMouseDown,
+            onMouseLeave: () => {
+              pointerStagePosRef.current = null;
+              setHoverWorldPos(null);
+            },
+            onMouseMove: (e) => {
+              if (!stageRef.current) return;
+              const rect = stageRef.current.getBoundingClientRect();
+              const sx = e.clientX - rect.left;
+              const sy = e.clientY - rect.top;
+              pointerStagePosRef.current = { x: sx, y: sy };
+              if (e.shiftKey && !shiftHeld) setShiftHeld(true);
+              else if (!e.shiftKey && shiftHeld) setShiftHeld(false);
+              if (e.shiftKey && (activeTool === "pen" || activeTool === "highlighter") && lastBrushAnchorRef.current?.tool === activeTool) {
+                setHoverWorldPos(screenToWorld(viewportRef.current, sx, sy));
+              } else if (hoverWorldPos !== null) {
+                setHoverWorldPos(null);
+              }
+            },
             ref: stageRef,
             style: (() => {
               let gridWorldStep = 24;
@@ -23747,6 +24139,13 @@
                           allItems: items,
                           draftConnector,
                           draftFrame,
+                          draftPolylineGuide: shiftHeld && hoverWorldPos && !draftStroke && (activeTool === "pen" || activeTool === "highlighter") && lastBrushAnchorRef.current?.tool === activeTool ? {
+                            from: lastBrushAnchorRef.current.point,
+                            to: [hoverWorldPos.x, hoverWorldPos.y],
+                            color: strokeColor,
+                            strokeWidth: activeTool === "highlighter" ? Math.max(12, strokeWidth * 3) : strokeWidth,
+                            opacity: activeTool === "highlighter" ? 0.42 : 1
+                          } : null,
                           draftShape,
                           draftStroke,
                           marqueeBounds,
@@ -23758,7 +24157,55 @@
                           snapGuides,
                           zoom: viewport.zoom
                         }
-                      )
+                      ),
+                      dragPreview && (() => {
+                        const previewZ = nextZ(items) + 10;
+                        if (dragPreview.asset) {
+                          const slots = computeLinkedInsertSlots([dragPreview.asset], dragPreview.world);
+                          return slots.map(({ asset, bounds }) => {
+                            const thumbUrl = asset.mediaType === "audio" || asset.mediaType === "other" ? null : hostBridge.buildLibraryMediaUrl(
+                              Math.max(bounds.width, bounds.height) * viewport.zoom < 520 ? "thumbnail" : "preview",
+                              asset.assetId
+                            );
+                            return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                              "div",
+                              {
+                                "aria-hidden": "true",
+                                className: "sb-drop-preview-card",
+                                style: {
+                                  left: bounds.minX,
+                                  top: bounds.minY,
+                                  width: bounds.width,
+                                  height: bounds.height,
+                                  zIndex: previewZ
+                                },
+                                children: thumbUrl ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("img", { alt: "", src: thumbUrl }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: asset.mediaType === "audio" ? "audio" : "image-fallback", size: 36 })
+                              },
+                              `drop-prev-${asset.assetId}`
+                            );
+                          });
+                        }
+                        const count = Math.min(9, dragPreview.externalCount);
+                        return Array.from({ length: count }, (_, idx) => {
+                          const box = computeExternalFileBounds(count, idx, dragPreview.world, "image");
+                          return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                            "div",
+                            {
+                              "aria-hidden": "true",
+                              className: "sb-drop-preview-card",
+                              style: {
+                                left: box.x,
+                                top: box.y,
+                                width: box.w,
+                                height: box.h,
+                                zIndex: previewZ
+                              },
+                              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "image-fallback", size: 36 })
+                            },
+                            `drop-ext-${idx}`
+                          );
+                        });
+                      })()
                     ]
                   }
                 ),
@@ -23769,6 +24216,7 @@
                   const railLeft = Math.max(8, Math.min(stageSize.width - 42, Math.round(topRight.x + 8)));
                   const railTop = Math.max(8, Math.min(stageSize.height - 68, Math.round(topRight.y)));
                   const allLocked = selectedItems.every((it) => it.locked);
+                  const hasUnlocked = selectedItems.some((it) => !it.locked);
                   return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
                     "div",
                     {
@@ -23793,7 +24241,7 @@
                             children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: allLocked ? "lock" : "unlock", size: 14 })
                           }
                         ),
-                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                        hasUnlocked && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
                           "button",
                           {
                             "aria-label": translate(locale, "deleteSelected"),
@@ -23824,7 +24272,6 @@
                     eraserSize,
                     fillColor,
                     fontSize,
-                    lineCurved,
                     lineDashStyle,
                     lineEndHead,
                     lineStartHead,
@@ -23859,7 +24306,6 @@
                         if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
                       }
                     },
-                    onChangeLineCurved: setLineCurved,
                     onChangeLineDashStyle: (dash) => {
                       setLineDashStyle(dash);
                       if (selectedIds.size > 0) {
@@ -23924,25 +24370,9 @@
                         if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
                       }
                     },
-                    onDistribute: (axis) => commitItems(distributeItems(items, selectedIds, axis), true),
+                    onAutoArrange: (style) => commitItems(arrangeItemsAuto(items, selectedIds, style), true),
                     onExtractPalette: handleExtractPalette,
                     onToggleCrop: (id) => setCroppingId((cur) => cur === id ? null : id),
-                    onToggleSelectedCurve: () => {
-                      const itemsById = new Map(items.map((it) => [it.id, it]));
-                      const next = items.map((it) => {
-                        if (!selectedIds.has(it.id) || it.locked) return it;
-                        if (it.kind === "shape" && (it.shape === "line" || it.shape === "arrow" || it.shape === "double-arrow")) {
-                          return it.controlPoint ? { ...it, controlPoint: null } : { ...it, controlPoint: defaultCurveControlPoint(it.x, it.y, it.x + it.w, it.y + it.h) };
-                        }
-                        if (it.kind === "connector") {
-                          const p1 = resolveAnchorPoint(it.from, itemsById);
-                          const p2 = resolveAnchorPoint(it.to, itemsById);
-                          return it.controlPoint ? { ...it, controlPoint: null } : { ...it, controlPoint: defaultCurveControlPoint(p1.x, p1.y, p2.x, p2.y) };
-                        }
-                        return it;
-                      });
-                      if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
-                    },
                     onUpdateSelected: (patch, commit = true) => {
                       const lockPatch = "locked" in patch;
                       const next = items.map((it) => selectedIds.has(it.id) && (lockPatch || !it.locked) ? { ...it, ...patch } : it);
@@ -24037,6 +24467,13 @@
           {
             locale,
             onClose: () => setLibraryDrawerOpen(false),
+            onDragAssetEnd: () => {
+              draggingLibraryAssetRef.current = null;
+              setDragPreview(null);
+            },
+            onDragAssetStart: (asset) => {
+              draggingLibraryAssetRef.current = asset;
+            },
             onInsertAsset: (asset) => {
               insertLinkedAssets([asset]);
               showToast(translate(locale, "pasteAssetsToast", { count: 1 }));

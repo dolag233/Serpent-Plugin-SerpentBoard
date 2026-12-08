@@ -428,13 +428,19 @@ export async function renderBoardToCanvas(input: {
         ctx.lineJoin = 'round';
         ctx.beginPath();
         ctx.moveTo(item.points[0]![0], item.points[0]![1]);
-        for (let i = 1; i < item.points.length - 1; i += 1) {
-          const xc = (item.points[i]![0] + item.points[i + 1]![0]) / 2;
-          const yc = (item.points[i]![1] + item.points[i + 1]![1]) / 2;
-          ctx.quadraticCurveTo(item.points[i]![0], item.points[i]![1], xc, yc);
+        if (item.linear) {
+          for (let i = 1; i < item.points.length; i += 1) {
+            ctx.lineTo(item.points[i]![0], item.points[i]![1]);
+          }
+        } else {
+          for (let i = 1; i < item.points.length - 1; i += 1) {
+            const xc = (item.points[i]![0] + item.points[i + 1]![0]) / 2;
+            const yc = (item.points[i]![1] + item.points[i + 1]![1]) / 2;
+            ctx.quadraticCurveTo(item.points[i]![0], item.points[i]![1], xc, yc);
+          }
+          const last = item.points[item.points.length - 1]!;
+          ctx.lineTo(last[0], last[1]);
         }
-        const last = item.points[item.points.length - 1]!;
-        ctx.lineTo(last[0], last[1]);
         ctx.stroke();
         ctx.restore();
         break;

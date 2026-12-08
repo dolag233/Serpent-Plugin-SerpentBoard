@@ -19,6 +19,13 @@ interface VectorLayerProps {
   draftShape: ShapeBoardItem | null;
   draftConnector: ConnectorBoardItem | null;
   draftFrame: WorldBounds | null;
+  draftPolylineGuide?: {
+    from: [number, number];
+    to: [number, number];
+    color: string;
+    strokeWidth: number;
+    opacity: number;
+  } | null;
   marqueeBounds: WorldBounds | null;
   snapGuides: readonly SnapGuide[];
   onPointerDownVector: (e: ReactMouseEvent, item: StrokeBoardItem | ShapeBoardItem | ConnectorBoardItem) => void;
@@ -27,13 +34,19 @@ interface VectorLayerProps {
   onResetLineCurve: (item: ShapeBoardItem | ConnectorBoardItem) => void;
 }
 
-function strokeToSmoothPath(points: readonly [number, number][]): string {
+function strokeToPath(points: readonly [number, number][], linear?: boolean): string {
   if (points.length === 0) return '';
   if (points.length === 1) {
     const [x, y] = points[0]!;
     return `M ${x} ${y} L ${x + 0.1} ${y + 0.1}`;
   }
   const cmds: string[] = [`M ${points[0]![0]} ${points[0]![1]}`];
+  if (linear) {
+    for (let i = 1; i < points.length; i += 1) {
+      cmds.push(`L ${points[i]![0]} ${points[i]![1]}`);
+    }
+    return cmds.join(' ');
+  }
   for (let i = 1; i < points.length - 1; i += 1) {
     const xc = (points[i]![0] + points[i + 1]![0]) / 2;
     const yc = (points[i]![1] + points[i + 1]![1]) / 2;
@@ -132,6 +145,7 @@ export function VectorLayer({
   draftShape,
   draftConnector,
   draftFrame,
+  draftPolylineGuide,
   marqueeBounds,
   snapGuides,
   onPointerDownVector,
@@ -171,6 +185,7 @@ export function VectorLayer({
           fill="#ffffff"
           key={h.id}
           onMouseDown={(e) => {
+            if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
             onStartVectorResize(e, targetItem, h.id);
@@ -199,6 +214,7 @@ export function VectorLayer({
         cy={y1}
         fill="#3b82f6"
         onMouseDown={(e) => {
+          if (e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
           onStartLineHandleDrag(e, item, 'start');
@@ -218,6 +234,7 @@ export function VectorLayer({
           onResetLineCurve(item);
         }}
         onMouseDown={(e) => {
+          if (e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
           onStartLineHandleDrag(e, item, 'mid');
@@ -232,6 +249,7 @@ export function VectorLayer({
         cy={y2}
         fill="#3b82f6"
         onMouseDown={(e) => {
+          if (e.button !== 0) return;
           e.preventDefault();
           e.stopPropagation();
           onStartLineHandleDrag(e, item, 'end');
@@ -249,7 +267,7 @@ export function VectorLayer({
       {renderable.map((item) => {
         const selected = selectedIds.has(item.id);
         if (item.kind === 'stroke') {
-          const d = strokeToSmoothPath(item.points);
+          const d = strokeToPath(item.points, item.linear);
           return (
             <g
               className="sb-vector-hit"
@@ -503,6 +521,21 @@ export function VectorLayer({
           width={draftFrame.width}
           x={draftFrame.minX}
           y={draftFrame.minY}
+        />
+      )}
+
+      {draftPolylineGuide && (
+        <line
+          opacity={Math.min(0.6, draftPolylineGuide.opacity * 0.6)}
+          pointerEvents="none"
+          stroke={draftPolylineGuide.color}
+          strokeDasharray={`${5 * invZoom} ${4 * invZoom}`}
+          strokeLinecap="round"
+          strokeWidth={draftPolylineGuide.strokeWidth}
+          x1={draftPolylineGuide.from[0]}
+          x2={draftPolylineGuide.to[0]}
+          y1={draftPolylineGuide.from[1]}
+          y2={draftPolylineGuide.to[1]}
         />
       )}
 

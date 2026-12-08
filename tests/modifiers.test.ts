@@ -1,0 +1,153 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  computeArrowNudgeDelta,
+  computeExternalFileBounds,
+  computeLinkedInsertSlots,
+  computeModifiedBoxDraw,
+  computeModifiedLineSegment,
+  computeModifiedResizeBox,
+  constrainDragDeltaAxis,
+  filterUnlockedSelectionIds,
+} from '../src/ui/canvas/modifiers';
+import type { AssetSummary, BoardItem } from '../src/ui/types';
+
+describe('SerpentBoard modifier geometry & selection helpers', () => {
+  it('draws 1:1 square/circle with Shift and center-out with Alt', () => {
+    expect(
+      computeModifiedBoxDraw({ x: 100, y: 100 }, { x: 160, y: 130 }, {
+        constrainAspect: true,
+        fromCenter: false,
+      }),
+    ).toEqual({ x: 100, y: 100, w: 60, h: 60 });
+
+    expect(
+      computeModifiedBoxDraw({ x: 100, y: 100 }, { x: 60, y: 70 }, {
+        constrainAspect: true,
+        fromCenter: false,
+      }),
+    ).toEqual({ x: 60, y: 60, w: 40, h: 40 });
+
+    expect(
+      computeModifiedBoxDraw({ x: 100, y: 100 }, { x: 150, y: 120 }, {
+        constrainAspect: false,
+        fromCenter: true,
+      }),
+    ).toEqual({ x: 50, y: 80, w: 100, h: 40 });
+
+    expect(
+      computeModifiedBoxDraw({ x: 100, y: 100 }, { x: 150, y: 120 }, {
+        constrainAspect: true,
+        fromCenter: true,
+      }),
+    ).toEqual({ x: 50, y: 50, w: 100, h: 100 });
+  });
+
+  it('snaps line segments with Shift and mirrors around start center with Alt', () => {
+    const seg = computeModifiedLineSegment({ x: 100, y: 100 }, { x: 150, y: 102 }, {
+      snapAngle: true,
+      fromCenter: true,
+    });
+    expect(Math.round(seg.x1)).toBe(50);
+    expect(Math.round(seg.y1)).toBe(100);
+    expect(Math.round(seg.dx)).toBe(100);
+    expect(Math.round(seg.dy)).toBe(0);
+  });
+
+  it('resizes boxes symmetrically with Alt and preserves aspect ratio with Shift', () => {
+    expect(
+      computeModifiedResizeBox({ x: 100, y: 100, w: 100, h: 60 }, 'se', 20, 10, 16, 16, {
+        keepAspect: false,
+        fromCenter: true,
+      }),
+    ).toEqual({ x: 80, y: 90, w: 140, h: 80 });
+
+    const aspectBox = computeModifiedResizeBox(
+      { x: 0, y: 0, w: 100, h: 50 },
+      'se',
+      50,
+      10,
+      16,
+      16,
+      { keepAspect: true, fromCenter: false },
+    );
+    expect(aspectBox.x).toBe(0);
+    expect(aspectBox.y).toBe(0);
+    expect(aspectBox.w).toBeCloseTo(150);
+    expect(aspectBox.h).toBeCloseTo(75);
+  });
+
+  it('excludes locked items from multi-selection drags', () => {
+    const itemA: BoardItem = {
+      id: 'a',
+      kind: 'shape',
+      shape: 'rect',
+      x: 0,
+      y: 0,
+      w: 50,
+      h: 50,
+      strokeColor: '#fff',
+      fillColor: 'transparent',
+      strokeWidth: 2,
+      locked: true,
+      zIndex: 1,
+      createdAt: '',
+    };
+    const itemB: BoardItem = { ...itemA, id: 'b', locked: false, zIndex: 2 };
+    const dragIds = filterUnlockedSelectionIds([itemA, itemB], new Set(['a', 'b']));
+    expect([...dragIds]).toEqual(['b']);
+  });
+
+  it('constrains drag axis when Shift is held', () => {
+    expect(constrainDragDeltaAxis(42, 12, true)).toEqual({ dx: 42, dy: 0 });
+    expect(constrainDragDeltaAxis(8, -35, true)).toEqual({ dx: 0, dy: -35 });
+    expect(constrainDragDeltaAxis(8, -35, false)).toEqual({ dx: 8, dy: -35 });
+  });
+
+  it('centers single dropped/pasted linked asset and external files on pointer world coordinates', () => {
+    const asset: AssetSummary = {
+      assetId: 'asset-1',
+      displayName: 'hero.png',
+      relativeFilePath: 'hero.png',
+      currentRevisionId: 'rev-1',
+      mediaType: 'image',
+      byteSize: 1000,
+      modifiedAt: '',
+      availability: 'available',
+      rating: 0,
+      favorite: false,
+      deletedAt: null,
+      managedFolderId: null,
+      width: 600,
+      height: 400,
+    };
+    const [slot] = computeLinkedInsertSlots([asset], { x: 500, y: 400 });
+    expect(slot?.bounds).toEqual({
+      minX: 350,
+      minY: 300,
+      maxX: 650,
+      maxY: 500,
+      width: 300,
+      height: 200,
+    });
+
+    expect(computeExternalFileBounds(1, 0, { x: 500, y: 400 }, 'image')).toEqual({
+      x: 350,
+      y: 290,
+      w: 300,
+      h: 220,
+    });
+  });
+
+  it('computes 1px and 10px arrow-key nudge deltas', () => {
+    expect(computeArrowNudgeDelta('ArrowUp', false)).toEqual({ dx: 0, dy: -1 });
+    expect(computeArrowNudgeDelta('ArrowDown', false)).toEqual({ dx: 0, dy: 1 });
+    expect(computeArrowNudgeDelta('ArrowLeft', false)).toEqual({ dx: -1, dy: 0 });
+    expect(computeArrowNudgeDelta('ArrowRight', false)).toEqual({ dx: 1, dy: 0 });
+    expect(computeArrowNudgeDelta('ArrowUp', true)).toEqual({ dx: 0, dy: -10 });
+    expect(computeArrowNudgeDelta('ArrowDown', true)).toEqual({ dx: 0, dy: 10 });
+    expect(computeArrowNudgeDelta('ArrowLeft', true)).toEqual({ dx: -10, dy: 0 });
+    expect(computeArrowNudgeDelta('ArrowRight', true)).toEqual({ dx: 10, dy: 0 });
+    expect(computeArrowNudgeDelta('Enter', false)).toBeNull();
+  });
+});

@@ -179,6 +179,15 @@ class SerpentBoardHostBridge {
     );
   }
 
+  toggleHostSidePanels(): void {
+    window.parent.postMessage(
+      {
+        type: 'plugin-ui.toggle-side-panels',
+      },
+      '*',
+    );
+  }
+
   invokeCommand<T = unknown>(commandId: string, input?: unknown, timeoutMs = 35_000): Promise<T> {
     const requestId = crypto.randomUUID();
     return new Promise<T>((resolve, reject) => {

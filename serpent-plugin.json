@@ -92,6 +92,17 @@
         "extensions": [".serpboard"]
       }
     ],
+    "formatFilters": [
+      {
+        "id": "serpentboard-format",
+        "label": "Board",
+        "labelLocales": {
+          "zh-CN": "画板",
+          "en": "Board"
+        },
+        "extensions": [".serpboard"]
+      }
+    ],
     "settings": [
       {
         "id": "show-grid",

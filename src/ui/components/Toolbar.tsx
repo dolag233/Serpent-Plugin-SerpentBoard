@@ -26,7 +26,6 @@ const TOOL_GROUPS: ReadonlyArray<ReadonlyArray<{ id: ToolId; icon: SbIconName; l
   ],
   [
     { id: 'text', icon: 'text', labelKey: 'toolText', shortcut: 'T' },
-    { id: 'sticky', icon: 'sticky', labelKey: 'toolSticky', shortcut: 'N' },
     { id: 'frame', icon: 'frame', labelKey: 'toolFrame', shortcut: 'F' },
   ],
 ];

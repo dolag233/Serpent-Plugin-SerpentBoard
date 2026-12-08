@@ -30,7 +30,6 @@ import {
   arrangeItemsAuto,
   computeResizeSnap,
   computeSnapDelta,
-  distributeItems,
   findNearestAnchorOnItems,
   moveItemBy,
   reorderZIndex,
@@ -38,6 +37,16 @@ import {
   type AlignMode,
   type SnapGuide,
 } from './canvas/layout';
+import {
+  computeArrowNudgeDelta,
+  computeExternalFileBounds,
+  computeLinkedInsertSlots,
+  computeModifiedBoxDraw,
+  computeModifiedLineSegment,
+  computeModifiedResizeBox,
+  constrainDragDeltaAxis,
+  filterUnlockedSelectionIds,
+} from './canvas/modifiers';
 import {
   fitBoundsInViewport,
   getCombinedBounds,
@@ -96,7 +105,6 @@ const TOOL_SHORTCUT_BY_CODE: Record<string, ToolId> = {
   KeyR: 'rect',
   KeyO: 'ellipse',
   KeyT: 'text',
-  KeyN: 'sticky',
   KeyF: 'frame',
 };
 
@@ -153,24 +161,6 @@ function nextZ(items: readonly BoardItem[]): number {
     if (it.zIndex > max) max = it.zIndex;
   }
   return max + 1;
-}
-
-function defaultCurveControlPoint(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-): { x: number; y: number } {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const len = Math.max(1, Math.hypot(dx, dy));
-  const mx = (x1 + x2) / 2;
-  const my = (y1 + y2) / 2;
-  const offset = Math.max(24, Math.min(120, len * 0.25));
-  return {
-    x: mx - (dy / len) * offset,
-    y: my + (dx / len) * offset,
-  };
 }
 
 function findContainingFrame(
@@ -285,13 +275,24 @@ export function App() {
   const [lineStartHead, setLineStartHead] = useState<LineEndStyle>('none');
   const [lineEndHead, setLineEndHead] = useState<LineEndStyle>('none');
   const [lineDashStyle, setLineDashStyle] = useState<LineDashStyle>('solid');
-  const [lineCurved, setLineCurved] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [hideUi, setHideUi] = useState(false);
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number; nodeId: string | null } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    world: { x: number; y: number };
+    nodeId: string | null;
+  } | null>(null);
   const [showMinimap, setShowMinimap] = useState(true);
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [pendingBoardSwitch, setPendingBoardSwitch] = useState<string | null>(null);
+  const [shiftHeld, setShiftHeld] = useState(false);
+  const [hoverWorldPos, setHoverWorldPos] = useState<{ x: number; y: number } | null>(null);
+  const [dragPreview, setDragPreview] = useState<{
+    world: { x: number; y: number };
+    asset: AssetSummary | null;
+    externalCount: number;
+  } | null>(null);
 
   const selectTool = useCallback((tool: ToolId) => {
     const active = document.activeElement as HTMLElement | null;
@@ -300,6 +301,7 @@ export function App() {
     }
     setActiveTool(tool);
     beginEditNodeRef.current(null);
+    lastBrushAnchorRef.current = null;
     if (tool !== 'select' && tool !== 'hand') {
       setSelectedIds(new Set());
       setCroppingId(null);
@@ -347,6 +349,18 @@ export function App() {
   const mountViewTypeRef = useRef<string | undefined>(undefined);
   const savingInFlightRef = useRef<Promise<boolean> | null>(null);
   const internalClipboardRef = useRef<{ items: BoardItem[]; copiedAt: number; serpentSigAtCopy: string | null } | null>(null);
+  const pointerStagePosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastBrushAnchorRef = useRef<{ point: [number, number]; tool: 'pen' | 'highlighter' } | null>(null);
+  const draggingLibraryAssetRef = useRef<AssetSummary | null>(null);
+  const activeShapeDrawingRef = useRef(false);
+
+  const resolvePasteWorld = useCallback((): { x: number; y: number } => {
+    const pos = pointerStagePosRef.current;
+    if (pos) {
+      return screenToWorld(viewportRef.current, pos.x, pos.y);
+    }
+    return screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
+  }, [stageSize.height, stageSize.width]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -389,6 +403,7 @@ export function App() {
     setLoadingBoard(true);
     setSelectedIds(new Set());
     setCroppingId(null);
+    lastBrushAnchorRef.current = null;
     try {
       const res = await hostBridge.invokeCommand<{
         asset: AssetSummary | null;
@@ -740,29 +755,17 @@ export function App() {
   ) => {
     if (assetsToInsert.length === 0) return;
     const origin = centerWorld ?? screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
-    const cols = Math.max(1, Math.ceil(Math.sqrt(assetsToInsert.length)));
-    const cellW = 320;
-    const gap = 24;
-    const startX = origin.x - ((Math.min(cols, assetsToInsert.length) * (cellW + gap)) - gap) / 2;
-    let cursorY = origin.y - 160;
-    let rowMaxH = 0;
+    const slots = computeLinkedInsertSlots(assetsToInsert, origin);
     let z = nextZ(itemsRef.current);
     const created: BoardItem[] = [];
     const nextLinked = { ...linkedAssets };
 
-    assetsToInsert.forEach((asset, idx) => {
+    slots.forEach(({ asset, bounds }) => {
       nextLinked[asset.assetId] = asset;
-      const col = idx % cols;
-      if (col === 0 && idx > 0) {
-        cursorY += rowMaxH + gap;
-        rowMaxH = 0;
-      }
-      const ratio = asset.width && asset.height ? asset.width / asset.height : 16 / 10;
-      const w = 300;
-      const h = Math.max(120, Math.min(480, Math.round(w / ratio)));
-      rowMaxH = Math.max(rowMaxH, h);
-      const x = startX + col * (cellW + gap);
-      const y = cursorY;
+      const x = bounds.minX;
+      const y = bounds.minY;
+      const w = bounds.width;
+      const h = bounds.height;
       const now = new Date().toISOString();
 
       if (asset.mediaType === 'audio') {
@@ -882,17 +885,21 @@ export function App() {
       };
 
       const now = new Date().toISOString();
-      const x = origin.x - 150 + (i % 3) * 320;
-      const y = origin.y - 120 + Math.floor(i / 3) * 240;
+      const mediaKind = mimeType.startsWith('audio/')
+        ? 'audio'
+        : mimeType.startsWith('video/')
+          ? 'video'
+          : 'image';
+      const { x, y, w, h } = computeExternalFileBounds(mediaFiles.length, i, origin, mediaKind);
 
-      if (mimeType.startsWith('audio/')) {
+      if (mediaKind === 'audio') {
         created.push({
           id: crypto.randomUUID(),
           kind: 'audio',
           x,
           y,
-          w: 360,
-          h: 78,
+          w,
+          h,
           rotation: 0,
           opacity: 1,
           muted: false,
@@ -902,14 +909,14 @@ export function App() {
           zIndex: z++,
           createdAt: now,
         });
-      } else if (mimeType.startsWith('video/')) {
+      } else if (mediaKind === 'video') {
         created.push({
           id: crypto.randomUUID(),
           kind: 'video',
           x,
           y,
-          w: 320,
-          h: 200,
+          w,
+          h,
           rotation: 0,
           opacity: 1,
           posterTime: 0,
@@ -926,8 +933,8 @@ export function App() {
           kind: 'image',
           x,
           y,
-          w: 300,
-          h: 220,
+          w,
+          h,
           rotation: 0,
           opacity: 1,
           flipX: false,
@@ -1099,11 +1106,20 @@ export function App() {
       .catch(() => undefined);
   }, [selectedIds]);
 
-  const pasteInternalClipboard = useCallback((): boolean => {
+  const pasteInternalClipboard = useCallback((targetWorld?: { x: number; y: number }): boolean => {
     const buf = internalClipboardRef.current;
     if (!buf || buf.items.length === 0) return false;
     const z = nextZ(itemsRef.current);
-    const clones = cloneItemsBatchWithOffset(buf.items, 24, 24, z);
+    let dx = 24;
+    let dy = 24;
+    if (targetWorld) {
+      const bounds = getCombinedBounds(buf.items);
+      if (bounds) {
+        dx = Math.round(targetWorld.x - (bounds.minX + bounds.maxX) / 2);
+        dy = Math.round(targetWorld.y - (bounds.minY + bounds.maxY) / 2);
+      }
+    }
+    const clones = cloneItemsBatchWithOffset(buf.items, dx, dy, z);
     commitItems([...itemsRef.current, ...clones], true);
     setSelectedIds(new Set(clones.map((c) => c.id)));
     internalClipboardRef.current = { ...buf, items: clones };
@@ -1154,6 +1170,7 @@ export function App() {
       e.preventDefault();
       const files = e.clipboardData ? Array.from(e.clipboardData.files) : [];
       const text = e.clipboardData?.getData('text/plain') ?? '';
+      const targetWorld = resolvePasteWorld();
 
       void (async () => {
         try {
@@ -1165,62 +1182,74 @@ export function App() {
           const internal = internalClipboardRef.current;
           if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
             if (files.length > 0) {
-              await insertExternalFiles(files);
+              await insertExternalFiles(files, targetWorld);
               return;
             }
-            if (pasteInternalClipboard()) return;
+            if (pasteInternalClipboard(targetWorld)) return;
           }
           if (clip.assets && clip.assets.length > 0) {
-            insertLinkedAssets(clip.assets);
+            insertLinkedAssets(clip.assets, targetWorld);
             showToast(translate(locale, 'pasteAssetsToast', { count: clip.assets.length }));
             return;
           }
           if (files.length > 0) {
-            await insertExternalFiles(files);
+            await insertExternalFiles(files, targetWorld);
             return;
           }
           const converted = externalClipboardFilesToFiles(clip.externalFiles);
           if (converted.length > 0) {
-            await insertExternalFiles(converted);
+            await insertExternalFiles(converted, targetWorld);
             return;
           }
-          if (pasteInternalClipboard()) return;
+          if (pasteInternalClipboard(targetWorld)) return;
         } catch {
           // Fall back to external clipboard data or internal clipboard
           if (files.length > 0) {
-            await insertExternalFiles(files);
+            await insertExternalFiles(files, targetWorld);
             return;
           }
-          if (pasteInternalClipboard()) return;
+          if (pasteInternalClipboard(targetWorld)) return;
         }
         if (text.trim().length > 0) {
-          const center = screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
-          const note: BoardItem = {
+          const pastedText = text.trim();
+          const w = Math.max(220, Math.min(480, Math.ceil(fontSize * 12)));
+          const h = Math.max(40, Math.ceil(fontSize * 1.4) + 12);
+          const txtNode: BoardItem = {
             id: crypto.randomUUID(),
-            kind: 'sticky',
-            x: center.x - 110,
-            y: center.y - 80,
-            w: 220,
-            h: 160,
-            text: text.trim(),
-            colorTheme: 'yellow',
-            fontSize: 15,
+            kind: 'text',
+            x: Math.round(targetWorld.x - w / 2),
+            y: Math.round(targetWorld.y - h / 2),
+            w,
+            h,
+            text: pastedText,
+            fontSize,
+            fontWeight: textStyle.fontWeight,
+            fontStyle: textStyle.fontStyle,
+            textDecoration: textStyle.textDecoration,
+            fontFamily: textStyle.fontFamily,
+            align: textStyle.align,
+            color: strokeColor,
+            ...(textStyle.strokeWidth > 0
+              ? { strokeColor: textStyle.strokeColor, strokeWidth: textStyle.strokeWidth }
+              : {}),
+            showBackground: false,
             zIndex: nextZ(itemsRef.current),
             createdAt: new Date().toISOString(),
           };
-          commitItems([...itemsRef.current, note], true);
-          setSelectedIds(new Set([note.id]));
+          commitItems([...itemsRef.current, txtNode], true);
+          setSelectedIds(new Set([txtNode.id]));
         }
       })();
     };
 
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [commitItems, insertExternalFiles, insertLinkedAssets, locale, pasteInternalClipboard, showToast, stageSize.height, stageSize.width]);
+  }, [commitItems, fontSize, insertExternalFiles, insertLinkedAssets, locale, pasteInternalClipboard, resolvePasteWorld, showToast, strokeColor, textStyle]);
 
   // Global keyboard shortcuts (no bare single-letter hotkeys that conflict with typing)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(true);
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
@@ -1240,9 +1269,9 @@ export function App() {
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
         return;
       }
-      if (mod && !e.altKey && !e.shiftKey && e.code === 'Backslash' && mountViewTypeRef.current !== 'format-viewer') {
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b') {
         e.preventDefault();
-        setSidebarOpen((v) => !v);
+        hostBridge.toggleHostSidePanels();
         return;
       }
       const toolShortcut = !mod && !e.altKey && !e.shiftKey && !e.isComposing && !commandPaletteOpen && !pendingBoardSwitch
@@ -1262,7 +1291,9 @@ export function App() {
       }
       if (e.code === 'Space') {
         e.preventDefault();
-        setSpaceHeld(true);
+        if (!activeShapeDrawingRef.current) {
+          setSpaceHeld(true);
+        }
         return;
       }
       if (mod && e.key.toLowerCase() === 'c' && selectedIds.size > 0) {
@@ -1282,6 +1313,7 @@ export function App() {
       }
       if (mod && e.key.toLowerCase() === 'v') {
         const keyDownAt = Date.now();
+        const targetWorld = resolvePasteWorld();
         window.setTimeout(() => {
           if (nativePasteHandledRef.current >= keyDownAt - 10) return;
           if (!boardDocRef.current) return;
@@ -1294,29 +1326,30 @@ export function App() {
               const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(',') || null;
               const internal = internalClipboardRef.current;
               if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-                pasteInternalClipboard();
+                pasteInternalClipboard(targetWorld);
                 return;
               }
               if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets);
+                insertLinkedAssets(clip.assets, targetWorld);
                 showToast(translate(localeRef.current, 'pasteAssetsToast', { count: clip.assets.length }));
               } else {
                 const converted = externalClipboardFilesToFiles(clip.externalFiles);
                 if (converted.length > 0) {
-                  await insertExternalFiles(converted);
+                  await insertExternalFiles(converted, targetWorld);
                 } else {
-                  pasteInternalClipboard();
+                  pasteInternalClipboard(targetWorld);
                 }
               }
             })
             .catch(() => {
-              pasteInternalClipboard();
+              pasteInternalClipboard(targetWorld);
             });
         }, 40);
         return;
       }
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
+        lastBrushAnchorRef.current = null;
         setHistory((prev) => {
           const canChange = e.shiftKey ? prev.future.length > 0 : prev.past.length > 0;
           if (!canChange) return prev;
@@ -1353,12 +1386,37 @@ export function App() {
         e.preventDefault();
         const remaining = itemsRef.current.filter((it) => !selectedIds.has(it.id) || it.locked);
         if (remaining.length !== itemsRef.current.length) {
+          lastBrushAnchorRef.current = null;
           commitItems(remaining, true);
+          setSelectedIds(new Set());
         }
-        setSelectedIds(new Set());
         return;
       }
+      if (!mod && !e.altKey && selectedIds.size > 0) {
+        const delta = computeArrowNudgeDelta(e.key, e.shiftKey);
+        if (delta) {
+          e.preventDefault();
+          const currentItems = itemsRef.current;
+          const moveIds = filterUnlockedSelectionIds(currentItems, selectedIds);
+          for (const id of [...moveIds]) {
+            const owner = currentItems.find((it) => it.id === id);
+            if (owner?.kind !== 'frame') continue;
+            for (const candidate of currentItems) {
+              if (candidate.id === owner.id || candidate.locked || candidate.hidden) continue;
+              if (candidate.frameId === owner.id) {
+                moveIds.add(candidate.id);
+              }
+            }
+          }
+          if (moveIds.size > 0) {
+            const next = currentItems.map((it) => (moveIds.has(it.id) ? moveItemBy(it, delta.dx, delta.dy) : it));
+            commitItems(next, true);
+          }
+          return;
+        }
+      }
       if (e.key === 'Escape') {
+        lastBrushAnchorRef.current = null;
         if (pendingBoardSwitch) {
           setPendingBoardSwitch(null);
           return;
@@ -1374,9 +1432,15 @@ export function App() {
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Shift') setShiftHeld(false);
       if (e.code === 'Space') setSpaceHeld(false);
     };
-    const onWindowBlur = () => setSpaceHeld(false);
+    const onWindowBlur = () => {
+      setSpaceHeld(false);
+      setShiftHeld(false);
+      setDragPreview(null);
+      draggingLibraryAssetRef.current = null;
+    };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
@@ -1385,22 +1449,25 @@ export function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, [commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, pendingBoardSwitch, saveBoard, selectTool, selectedIds, showToast, stageSize.height, stageSize.width]);
+  }, [commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showToast, stageSize.height, stageSize.width]);
 
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
       const rect = el.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
-      if (e.ctrlKey || e.metaKey || e.altKey) {
-        e.preventDefault();
-        const factor = Math.exp(-e.deltaY * 0.008);
-        setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
-      } else {
-        setViewport((vp) => ({ ...vp, x: vp.x - e.deltaX, y: vp.y - e.deltaY }));
-      }
+      const rawDelta = e.deltaMode === 1
+        ? e.deltaY * 24
+        : e.deltaMode === 2
+          ? e.deltaY * 400
+          : e.deltaY;
+      const clamped = Math.max(-240, Math.min(240, rawDelta));
+      const sensitivity = e.ctrlKey ? 0.008 : 0.0018;
+      const factor = Math.exp(-clamped * sensitivity);
+      setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -1420,6 +1487,7 @@ export function App() {
       const startVp = viewportRef.current;
       const startX = e.clientX;
       const startY = e.clientY;
+      document.body.style.cursor = 'grabbing';
       const onMove = (ev: MouseEvent) => {
         setViewport({
           ...startVp,
@@ -1428,6 +1496,7 @@ export function App() {
         });
       };
       const onUp = () => {
+        document.body.style.cursor = '';
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
       };
@@ -1479,15 +1548,25 @@ export function App() {
     }
 
     if (activeTool === 'pen' || activeTool === 'highlighter') {
+      const priorAnchor = e.shiftKey && lastBrushAnchorRef.current?.tool === activeTool
+        ? lastBrushAnchorRef.current.point
+        : null;
       const straightLineMode = e.shiftKey;
+      const strokeColorVal = strokeColor;
+      const strokeWidthVal = activeTool === 'highlighter' ? Math.max(12, strokeWidth * 3) : strokeWidth;
+      const strokeOpacityVal = activeTool === 'highlighter' ? 0.42 : 1;
+      const initialPoints: Array<[number, number]> = priorAnchor
+        ? [priorAnchor, [world.x, world.y]]
+        : [[world.x, world.y]];
       const stroke: StrokeBoardItem = {
         id: crypto.randomUUID(),
         kind: 'stroke',
         tool: activeTool,
-        points: [[world.x, world.y]],
-        color: strokeColor,
-        strokeWidth: activeTool === 'highlighter' ? Math.max(12, strokeWidth * 3) : strokeWidth,
-        opacity: activeTool === 'highlighter' ? 0.42 : 1,
+        points: initialPoints,
+        color: strokeColorVal,
+        strokeWidth: strokeWidthVal,
+        opacity: strokeOpacityVal,
+        ...(straightLineMode ? { linear: true } : {}),
         zIndex: nextZ(itemsRef.current),
         createdAt: new Date().toISOString(),
       };
@@ -1496,8 +1575,9 @@ export function App() {
       const onMove = (ev: MouseEvent) => {
         const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
         if (straightLineMode) {
-          if (Math.hypot(pt.x - world.x, pt.y - world.y) >= 2) {
-            current = { ...current, points: [[world.x, world.y], [pt.x, pt.y]] };
+          const originPt = priorAnchor ?? [world.x, world.y];
+          if (priorAnchor || Math.hypot(pt.x - originPt[0], pt.y - originPt[1]) >= 2) {
+            current = { ...current, linear: true, points: [originPt, [pt.x, pt.y]] };
             setDraftStroke(current);
           }
           return;
@@ -1512,8 +1592,34 @@ export function App() {
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
         setDraftStroke(null);
-        if (current.points.length >= 2) {
-          commitItems([...itemsRef.current, current], true);
+        const endPt = current.points[current.points.length - 1];
+        if (current.points.length >= 2 && endPt) {
+          const prevItems = itemsRef.current;
+          const tail = prevItems[prevItems.length - 1];
+          const tailLastPt = tail?.kind === 'stroke' ? tail.points[tail.points.length - 1] : undefined;
+          if (
+            priorAnchor
+            && tail?.kind === 'stroke'
+            && !tail.locked
+            && tail.linear
+            && tail.tool === current.tool
+            && tail.color === current.color
+            && tail.strokeWidth === current.strokeWidth
+            && tail.opacity === current.opacity
+            && tailLastPt
+            && tailLastPt[0] === priorAnchor[0]
+            && tailLastPt[1] === priorAnchor[1]
+          ) {
+            const extended: StrokeBoardItem = { ...tail, points: [...tail.points, endPt] };
+            commitItems([...prevItems.slice(0, -1), extended], true);
+          } else {
+            commitItems([...prevItems, current], true);
+          }
+          lastBrushAnchorRef.current = { point: endPt, tool: activeTool };
+          setHoverWorldPos({ x: endPt[0], y: endPt[1] });
+        } else if (straightLineMode) {
+          lastBrushAnchorRef.current = { point: [world.x, world.y], tool: activeTool };
+          setHoverWorldPos({ x: world.x, y: world.y });
         }
       };
       window.addEventListener('mousemove', onMove);
@@ -1522,6 +1628,10 @@ export function App() {
     }
 
     if (activeTool === 'line' || activeTool === 'rect' || activeTool === 'ellipse') {
+      let anchor = { x: world.x, y: world.y };
+      let lastPt = { x: world.x, y: world.y };
+      let spaceReposition = false;
+      activeShapeDrawingRef.current = true;
       const shape: ShapeBoardItem = {
         id: crypto.randomUUID(),
         kind: 'shape',
@@ -1543,38 +1653,82 @@ export function App() {
       };
       let current = shape;
       setDraftShape(current);
+      const onShapeKeyDown = (ke: KeyboardEvent) => {
+        if (ke.code === 'Space') {
+          ke.preventDefault();
+          spaceReposition = true;
+        }
+      };
+      const onShapeKeyUp = (ke: KeyboardEvent) => {
+        if (ke.code === 'Space') spaceReposition = false;
+      };
       const onMove = (ev: MouseEvent) => {
         const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
-        let dx = pt.x - shape.x;
-        let dy = pt.y - shape.y;
-        if (ev.shiftKey && activeTool === 'line') {
-          const angle = Math.atan2(dy, dx);
-          const snappedAngle = Math.round(angle / (Math.PI / 12)) * (Math.PI / 12);
-          const dist = Math.hypot(dx, dy);
-          dx = Math.cos(snappedAngle) * dist;
-          dy = Math.sin(snappedAngle) * dist;
+        if (spaceReposition) {
+          const shiftX = pt.x - lastPt.x;
+          const shiftY = pt.y - lastPt.y;
+          anchor = { x: anchor.x + shiftX, y: anchor.y + shiftY };
+          current = {
+            ...current,
+            x: current.x + shiftX,
+            y: current.y + shiftY,
+            ...(current.controlPoint
+              ? { controlPoint: { x: current.controlPoint.x + shiftX, y: current.controlPoint.y + shiftY } }
+              : {}),
+          };
+          lastPt = pt;
+          setDraftShape(current);
+          return;
         }
-        current = {
-          ...current,
-          w: dx,
-          h: dy,
-          ...(activeTool === 'line' && lineCurved && Math.hypot(dx, dy) >= 6
-            ? { controlPoint: defaultCurveControlPoint(shape.x, shape.y, shape.x + dx, shape.y + dy) }
-            : { controlPoint: undefined }),
-        };
+        lastPt = pt;
+        if (activeTool === 'line') {
+          const seg = computeModifiedLineSegment(anchor, pt, {
+            snapAngle: ev.shiftKey,
+            fromCenter: ev.altKey,
+          });
+          current = {
+            ...current,
+            x: seg.x1,
+            y: seg.y1,
+            w: seg.dx,
+            h: seg.dy,
+            controlPoint: undefined,
+          };
+        } else {
+          const box = computeModifiedBoxDraw(anchor, pt, {
+            constrainAspect: ev.shiftKey,
+            fromCenter: ev.altKey,
+          });
+          current = {
+            ...current,
+            x: box.x,
+            y: box.y,
+            w: box.w,
+            h: box.h,
+            controlPoint: undefined,
+          };
+        }
         setDraftShape(current);
       };
       const onUp = () => {
+        activeShapeDrawingRef.current = false;
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('keydown', onShapeKeyDown);
+        window.removeEventListener('keyup', onShapeKeyUp);
         setDraftShape(null);
-        if (Math.hypot(current.w, current.h) >= 6) {
+        const createdSizeOk = activeTool === 'line'
+          ? Math.hypot(current.w, current.h) >= 6
+          : (current.w >= 4 || current.h >= 4) && Math.hypot(current.w, current.h) >= 6;
+        if (createdSizeOk) {
           commitItems([...itemsRef.current, current], true);
           setSelectedIds(new Set([current.id]));
         }
       };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
+      window.addEventListener('keydown', onShapeKeyDown);
+      window.addEventListener('keyup', onShapeKeyUp);
       return;
     }
 
@@ -1669,36 +1823,6 @@ export function App() {
       return;
     }
 
-    if (activeTool === 'sticky') {
-      const wasEditing = Boolean(editingNodeIdRef.current);
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT') && activeEl.closest('.sb-node')) {
-        activeEl.blur();
-      }
-      e.preventDefault();
-      if (wasEditing || editingNodeIdRef.current) {
-        beginEditNode(null);
-        return;
-      }
-      const note: BoardItem = {
-        id: crypto.randomUUID(),
-        kind: 'sticky',
-        x: world.x - 100,
-        y: world.y - 80,
-        w: 200,
-        h: 160,
-        text: '',
-        colorTheme: 'yellow',
-        fontSize,
-        zIndex: nextZ(itemsRef.current),
-        createdAt: new Date().toISOString(),
-      };
-      commitItems([...itemsRef.current, note], true);
-      setSelectedIds(new Set([note.id]));
-      beginEditNode(note.id);
-      return;
-    }
-
     if (activeTool === 'text') {
       const wasEditing = Boolean(editingNodeIdRef.current);
       const activeEl = document.activeElement as HTMLElement | null;
@@ -1747,7 +1871,10 @@ export function App() {
         activeEl.blur();
       }
       e.preventDefault();
-      const startW = world;
+      let startW = world;
+      let lastPt = world;
+      let spaceReposition = false;
+      activeShapeDrawingRef.current = true;
       let box: WorldBounds = {
         minX: startW.x,
         minY: startW.y,
@@ -1757,18 +1884,54 @@ export function App() {
         height: 0,
       };
       setDraftFrame(box);
+      const onFrameKeyDown = (ke: KeyboardEvent) => {
+        if (ke.code === 'Space') {
+          ke.preventDefault();
+          spaceReposition = true;
+        }
+      };
+      const onFrameKeyUp = (ke: KeyboardEvent) => {
+        if (ke.code === 'Space') spaceReposition = false;
+      };
       const onMove = (ev: MouseEvent) => {
         const cur = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
-        const minX = Math.min(startW.x, cur.x);
-        const minY = Math.min(startW.y, cur.y);
-        const maxX = Math.max(startW.x, cur.x);
-        const maxY = Math.max(startW.y, cur.y);
-        box = { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+        if (spaceReposition) {
+          const shiftX = cur.x - lastPt.x;
+          const shiftY = cur.y - lastPt.y;
+          startW = { x: startW.x + shiftX, y: startW.y + shiftY };
+          box = {
+            minX: box.minX + shiftX,
+            minY: box.minY + shiftY,
+            maxX: box.maxX + shiftX,
+            maxY: box.maxY + shiftY,
+            width: box.width,
+            height: box.height,
+          };
+          lastPt = cur;
+          setDraftFrame(box);
+          return;
+        }
+        lastPt = cur;
+        const rectBox = computeModifiedBoxDraw(startW, cur, {
+          constrainAspect: ev.shiftKey,
+          fromCenter: ev.altKey,
+        });
+        box = {
+          minX: rectBox.x,
+          minY: rectBox.y,
+          maxX: rectBox.x + rectBox.w,
+          maxY: rectBox.y + rectBox.h,
+          width: rectBox.w,
+          height: rectBox.h,
+        };
         setDraftFrame(box);
       };
       const onUp = () => {
+        activeShapeDrawingRef.current = false;
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('keydown', onFrameKeyDown);
+        window.removeEventListener('keyup', onFrameKeyUp);
         setDraftFrame(null);
         const hasDragSize = box.width >= 24 && box.height >= 24;
         const frame: FrameBoardItem = {
@@ -1793,7 +1956,7 @@ export function App() {
   };
 
   const handleNodePointerDown = useCallback((e: ReactMouseEvent, item: BoardItem) => {
-    if (spaceHeld || activeTool === 'hand') return;
+    if (e.button !== 0 || spaceHeld || activeTool === 'hand') return;
     e.stopPropagation();
 
     if (activeTool === 'eraser') {
@@ -1838,10 +2001,11 @@ export function App() {
       return;
     }
 
-    const dragIds = new Set(nextSelected);
-    // Moving a Region (frame) carries ONLY items assigned to that Region (frameId === item.id)
+    const baseItems = itemsRef.current;
+    const dragIds = filterUnlockedSelectionIds(baseItems, nextSelected);
+    // Moving a Region (frame) carries ONLY unlocked items assigned to that Region (frameId === item.id)
     if (item.kind === 'frame') {
-      for (const candidate of itemsRef.current) {
+      for (const candidate of baseItems) {
         if (candidate.id === item.id || candidate.locked || candidate.hidden) continue;
         if (candidate.frameId === item.id) {
           dragIds.add(candidate.id);
@@ -1849,7 +2013,6 @@ export function App() {
       }
     }
 
-    const baseItems = itemsRef.current;
     const movingItems = baseItems.filter((it) => dragIds.has(it.id));
     const staticItems = baseItems.filter((it) => !dragIds.has(it.id));
     const baseBounds = getCombinedBounds(movingItems);
@@ -1858,9 +2021,10 @@ export function App() {
     let moved = false;
 
     const onMove = (ev: MouseEvent) => {
-      let dx = (ev.clientX - startX) / viewportRef.current.zoom;
-      let dy = (ev.clientY - startY) / viewportRef.current.zoom;
-      if (Math.hypot(dx, dy) > 1) moved = true;
+      const rawDx = (ev.clientX - startX) / viewportRef.current.zoom;
+      const rawDy = (ev.clientY - startY) / viewportRef.current.zoom;
+      if (Math.hypot(rawDx, rawDy) > 1) moved = true;
+      let { dx, dy } = constrainDragDeltaAxis(rawDx, rawDy, moved && ev.shiftKey);
 
       if (snapEnabled && baseBounds) {
         const shiftedBounds: WorldBounds = {
@@ -1934,33 +2098,30 @@ export function App() {
       const dx = (ev.clientX - startX) / safeZoom;
       const dy = (ev.clientY - startY) / safeZoom;
 
-      let minX = origBounds.minX;
-      let minY = origBounds.minY;
-      let maxX = origBounds.maxX;
-      let maxY = origBounds.maxY;
-
-      if (handle.includes('e')) maxX = Math.max(minX + minSize, origBounds.maxX + dx);
-      if (handle.includes('s')) maxY = Math.max(minY + minSize, origBounds.maxY + dy);
-      if (handle.includes('w')) minX = Math.min(maxX - minSize, origBounds.minX + dx);
-      if (handle.includes('n')) minY = Math.min(maxY - minSize, origBounds.minY + dy);
-
-      if (ev.shiftKey && origBounds.height > 0) {
-        const ratio = origBounds.width / origBounds.height;
-        const nextW = maxX - minX;
-        const nextH = nextW / Math.max(0.05, ratio);
-        if (handle.includes('n')) minY = maxY - Math.max(minSize, nextH);
-        else maxY = minY + Math.max(minSize, nextH);
-      }
+      const box = computeModifiedResizeBox(
+        {
+          x: origBounds.minX,
+          y: origBounds.minY,
+          w: Math.max(1, origBounds.width),
+          h: Math.max(1, origBounds.height),
+        },
+        handle,
+        dx,
+        dy,
+        minSize,
+        minSize,
+        { keepAspect: ev.shiftKey, fromCenter: ev.altKey },
+      );
 
       const next = baseItems.map((it) => {
         if (it.id !== item.id) return it;
         if (it.kind === 'shape') {
           return {
             ...it,
-            x: minX,
-            y: minY,
-            w: maxX - minX,
-            h: maxY - minY,
+            x: box.x,
+            y: box.y,
+            w: box.w,
+            h: box.h,
           };
         }
         if (it.kind === 'stroke') {
@@ -1969,10 +2130,10 @@ export function App() {
           const origInnerMinY = origBounds.minY + pad;
           const origInnerW = Math.max(1, origBounds.width - pad * 2);
           const origInnerH = Math.max(1, origBounds.height - pad * 2);
-          const newInnerMinX = minX + pad;
-          const newInnerMinY = minY + pad;
-          const newInnerW = Math.max(4, maxX - minX - pad * 2);
-          const newInnerH = Math.max(4, maxY - minY - pad * 2);
+          const newInnerMinX = box.x + pad;
+          const newInnerMinY = box.y + pad;
+          const newInnerW = Math.max(4, box.w - pad * 2);
+          const newInnerH = Math.max(4, box.h - pad * 2);
           return {
             ...it,
             points: it.points.map(([px, py]): [number, number] => [
@@ -2174,47 +2335,16 @@ export function App() {
         return;
       }
 
-      let x = orig.x;
-      let y = orig.y;
-      let w = orig.w;
-      let h = orig.h;
-      const keepRatio = (item.kind === 'image' || item.kind === 'video') && !ev.shiftKey;
+      const keepRatio = (item.kind === 'image' || item.kind === 'video') ? !ev.shiftKey : ev.shiftKey;
       const ratio = Math.max(0.05, orig.w / Math.max(1, orig.h));
-
-      if (handle.includes('e')) w = Math.max(minW, orig.w + dx);
-      if (handle.includes('s')) h = Math.max(minH, orig.h + dy);
-      if (handle.includes('w')) {
-        w = Math.max(minW, orig.w - dx);
-        x = orig.x + (orig.w - w);
-      }
-      if (handle.includes('n')) {
-        h = Math.max(minH, orig.h - dy);
-        y = orig.y + (orig.h - h);
-      }
-      if (keepRatio) {
-        const horizScale = Math.abs(dx) / Math.max(1, orig.w);
-        const vertScale = Math.abs(dy) / Math.max(1, orig.h);
-        const useHeightPrimary = !handle.includes('e') && !handle.includes('w')
-          ? true
-          : (handle.includes('n') || handle.includes('s')) && vertScale > horizScale;
-        if (useHeightPrimary) {
-          w = Math.max(minW, h * ratio);
-          h = w / ratio;
-        } else {
-          h = Math.max(minH, w / ratio);
-          w = h * ratio;
-        }
-        if (h < minH) {
-          h = minH;
-          w = h * ratio;
-        }
-        if (w < minW) {
-          w = minW;
-          h = w / ratio;
-        }
-        if (handle.includes('w')) x = orig.x + (orig.w - w);
-        if (handle.includes('n')) y = orig.y + (orig.h - h);
-      }
+      const resized = computeModifiedResizeBox(orig, handle, dx, dy, minW, minH, {
+        keepAspect: keepRatio,
+        fromCenter: ev.altKey,
+      });
+      let x = resized.x;
+      let y = resized.y;
+      let w = resized.w;
+      let h = resized.h;
 
       if (snapEnabled) {
         const otherItems = baseItems.filter((it) => it.id !== item.id && !it.hidden);
@@ -2265,6 +2395,9 @@ export function App() {
   }, [croppingId, snapEnabled]);
 
   const handleDrop = (e: ReactDragEvent) => {
+    setDragPreview(null);
+    const draggingAsset = draggingLibraryAssetRef.current;
+    draggingLibraryAssetRef.current = null;
     if (!stageRef.current || !boardDoc) return;
     e.preventDefault();
     const rect = stageRef.current.getBoundingClientRect();
@@ -2278,6 +2411,10 @@ export function App() {
       } catch {
         // Ignore invalid payload
       }
+    }
+    if (draggingAsset && e.dataTransfer.files.length === 0) {
+      insertLinkedAssets([draggingAsset], world);
+      return;
     }
     const files = Array.from(e.dataTransfer.files);
     if (files.length > 0) {
@@ -2482,16 +2619,17 @@ export function App() {
       run: () => setSnapEnabled((v) => !v),
     },
     {
+      id: 'toggle-host-sidebars',
+      label: translate(locale, 'toggleHostSidebars'),
+      shortcut: IS_MAC ? '⌘B' : 'Ctrl+B',
+      icon: 'side-panels',
+      run: () => hostBridge.toggleHostSidePanels(),
+    },
+    {
       id: 'tool-line',
       label: translate(locale, 'toolLine'),
       icon: 'line',
       run: () => selectTool('line'),
-    },
-    {
-      id: 'tool-sticky',
-      label: translate(locale, 'toolSticky'),
-      icon: 'sticky',
-      run: () => selectTool('sticky'),
     },
     {
       id: 'tool-text',
@@ -2615,6 +2753,7 @@ export function App() {
       }
 
       const allLocked = sel.every((it) => it.locked);
+      const hasUnlocked = sel.some((it) => !it.locked);
       entries.push(
         {
           id: 'ctx-front',
@@ -2634,24 +2773,29 @@ export function App() {
           icon: allLocked ? 'unlock' : 'lock',
           onSelect: () => commitItems(items.map((it) => (activeIds.has(it.id) ? { ...it, locked: !allLocked } : it)), true),
         },
-        { id: 'sep-del', kind: 'separator' },
-        {
-          id: 'ctx-delete',
-          label: translate(locale, 'deleteLabel'),
-          icon: 'trash',
-          danger: true,
-          onSelect: () => {
-            const remaining = items.filter((it) => !activeIds.has(it.id) || it.locked);
-            if (remaining.length !== items.length) {
-              commitItems(remaining, true);
-            }
-            setSelectedIds(new Set());
-          },
-        },
+        ...(hasUnlocked
+          ? [
+              { id: 'sep-del', kind: 'separator' as const },
+              {
+                id: 'ctx-delete',
+                label: translate(locale, 'deleteLabel'),
+                icon: 'trash' as const,
+                danger: true,
+                onSelect: () => {
+                  const remaining = items.filter((it) => !activeIds.has(it.id) || it.locked);
+                  if (remaining.length !== items.length) {
+                    commitItems(remaining, true);
+                  }
+                  setSelectedIds(new Set());
+                },
+              },
+            ]
+          : []),
       );
       return entries;
     }
 
+    const menuPasteWorld = contextMenu.world;
     return [
       {
         id: 'ctx-paste',
@@ -2668,23 +2812,23 @@ export function App() {
               const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(',') || null;
               const internal = internalClipboardRef.current;
               if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-                pasteInternalClipboard();
+                pasteInternalClipboard(menuPasteWorld);
                 return;
               }
               if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets);
+                insertLinkedAssets(clip.assets, menuPasteWorld);
                 showToast(translate(locale, 'pasteAssetsToast', { count: clip.assets.length }));
               } else {
                 const converted = externalClipboardFilesToFiles(clip.externalFiles);
                 if (converted.length > 0) {
-                  await insertExternalFiles(converted);
+                  await insertExternalFiles(converted, menuPasteWorld);
                 } else {
-                  pasteInternalClipboard();
+                  pasteInternalClipboard(menuPasteWorld);
                 }
               }
             })
             .catch(() => {
-              pasteInternalClipboard();
+              pasteInternalClipboard(menuPasteWorld);
             });
         },
       },
@@ -2717,18 +2861,14 @@ export function App() {
         icon: 'export',
         onSelect: () => setExportModalOpen(true),
       },
-      ...(isSidebarMode
-        ? [
-            { id: 'sep-sidebar', kind: 'separator' as const },
-            {
-              id: 'ctx-toggle-sidebar',
-              icon: sidebarOpen ? ('panel-left-close' as const) : ('sidebar' as const),
-              label: translate(locale, sidebarOpen ? 'collapseSidebar' : 'expandSidebar'),
-              shortcut: IS_MAC ? '⌘\\' : 'Ctrl+\\',
-              onSelect: () => setSidebarOpen((v) => !v),
-            },
-          ]
-        : []),
+      { id: 'sep-sidebar', kind: 'separator' as const },
+      {
+        id: 'ctx-toggle-host-sidebars',
+        icon: 'side-panels' as const,
+        label: translate(locale, 'toggleHostSidebars'),
+        shortcut: IS_MAC ? '⌘B' : 'Ctrl+B',
+        onSelect: () => hostBridge.toggleHostSidePanels(),
+      },
     ];
   }, [
     boardDoc,
@@ -2737,13 +2877,13 @@ export function App() {
     croppingId,
     handleExtractPalette,
     handleSaveEmbeddedToLibrary,
+    insertExternalFiles,
     insertLinkedAssets,
-    isSidebarMode,
     items,
     locale,
+    pasteInternalClipboard,
     selectedIds,
     showToast,
-    sidebarOpen,
     stageSize.height,
     stageSize.width,
     updateItem,
@@ -2942,20 +3082,62 @@ export function App() {
         <main
           className={`sb-stage is-pattern-${boardDoc?.background.pattern ?? 'dots'} is-tool-${activeTool}${isDrawingTool ? ' is-drawing-tool' : ''}${spaceHeld || activeTool === 'hand' ? ' is-panning' : ''}`}
           onContextMenu={(e) => {
-            if (!boardDoc) return;
+            if (!boardDoc || !stageRef.current) return;
             e.preventDefault();
+            const rect = stageRef.current.getBoundingClientRect();
+            const world = screenToWorld(viewportRef.current, e.clientX - rect.left, e.clientY - rect.top);
             const targetEl = (e.target as HTMLElement | null)?.closest('[data-node-id]');
             const nodeId = targetEl?.getAttribute('data-node-id') ?? null;
             if (nodeId && !selectedIds.has(nodeId)) {
               setSelectedIds(new Set([nodeId]));
             }
-            setContextMenu({ x: e.clientX, y: e.clientY, nodeId });
+            setContextMenu({ x: e.clientX, y: e.clientY, world, nodeId });
+          }}
+          onDragLeave={(e) => {
+            const related = e.relatedTarget as Node | null;
+            if (!related || !e.currentTarget.contains(related)) {
+              setDragPreview(null);
+            }
           }}
           onDragOver={(e) => {
-            if (boardDoc) e.preventDefault();
+            if (!boardDoc || !stageRef.current) return;
+            e.preventDefault();
+            const rect = stageRef.current.getBoundingClientRect();
+            const world = screenToWorld(viewportRef.current, e.clientX - rect.left, e.clientY - rect.top);
+            const asset = draggingLibraryAssetRef.current;
+            let externalCount = 0;
+            if (!asset && e.dataTransfer.types.includes('Files')) {
+              const itemsList = Array.from(e.dataTransfer.items ?? []).filter((it) => it.kind === 'file');
+              externalCount = Math.max(1, itemsList.length);
+            }
+            if (asset || externalCount > 0) {
+              setDragPreview({ world, asset, externalCount });
+            }
           }}
           onDrop={handleDrop}
           onMouseDown={handleStageMouseDown}
+          onMouseLeave={() => {
+            pointerStagePosRef.current = null;
+            setHoverWorldPos(null);
+          }}
+          onMouseMove={(e) => {
+            if (!stageRef.current) return;
+            const rect = stageRef.current.getBoundingClientRect();
+            const sx = e.clientX - rect.left;
+            const sy = e.clientY - rect.top;
+            pointerStagePosRef.current = { x: sx, y: sy };
+            if (e.shiftKey && !shiftHeld) setShiftHeld(true);
+            else if (!e.shiftKey && shiftHeld) setShiftHeld(false);
+            if (
+              e.shiftKey
+              && (activeTool === 'pen' || activeTool === 'highlighter')
+              && lastBrushAnchorRef.current?.tool === activeTool
+            ) {
+              setHoverWorldPos(screenToWorld(viewportRef.current, sx, sy));
+            } else if (hoverWorldPos !== null) {
+              setHoverWorldPos(null);
+            }
+          }}
           ref={stageRef}
           style={(() => {
             let gridWorldStep = 24;
@@ -3097,6 +3279,21 @@ export function App() {
                   allItems={items}
                   draftConnector={draftConnector}
                   draftFrame={draftFrame}
+                  draftPolylineGuide={
+                    shiftHeld
+                    && hoverWorldPos
+                    && !draftStroke
+                    && (activeTool === 'pen' || activeTool === 'highlighter')
+                    && lastBrushAnchorRef.current?.tool === activeTool
+                      ? {
+                          from: lastBrushAnchorRef.current.point,
+                          to: [hoverWorldPos.x, hoverWorldPos.y],
+                          color: strokeColor,
+                          strokeWidth: activeTool === 'highlighter' ? Math.max(12, strokeWidth * 3) : strokeWidth,
+                          opacity: activeTool === 'highlighter' ? 0.42 : 1,
+                        }
+                      : null
+                  }
                   draftShape={draftShape}
                   draftStroke={draftStroke}
                   marqueeBounds={marqueeBounds}
@@ -3108,6 +3305,61 @@ export function App() {
                   snapGuides={snapGuides}
                   zoom={viewport.zoom}
                 />
+
+                {dragPreview && (() => {
+                  const previewZ = nextZ(items) + 10;
+                  if (dragPreview.asset) {
+                    const slots = computeLinkedInsertSlots([dragPreview.asset], dragPreview.world);
+                    return slots.map(({ asset, bounds }) => {
+                      const thumbUrl = asset.mediaType === 'audio' || asset.mediaType === 'other'
+                        ? null
+                        : hostBridge.buildLibraryMediaUrl(
+                            Math.max(bounds.width, bounds.height) * viewport.zoom < 520 ? 'thumbnail' : 'preview',
+                            asset.assetId,
+                          );
+                      return (
+                        <div
+                          aria-hidden="true"
+                          className="sb-drop-preview-card"
+                          key={`drop-prev-${asset.assetId}`}
+                          style={{
+                            left: bounds.minX,
+                            top: bounds.minY,
+                            width: bounds.width,
+                            height: bounds.height,
+                            zIndex: previewZ,
+                          }}
+                        >
+                          {thumbUrl ? (
+                            <img alt="" src={thumbUrl} />
+                          ) : (
+                            <SbIcon name={asset.mediaType === 'audio' ? 'audio' : 'image-fallback'} size={36} />
+                          )}
+                        </div>
+                      );
+                    });
+                  }
+                  const count = Math.min(9, dragPreview.externalCount);
+                  return Array.from({ length: count }, (_, idx) => {
+                    const box = computeExternalFileBounds(count, idx, dragPreview.world, 'image');
+                    return (
+                      <div
+                        aria-hidden="true"
+                        className="sb-drop-preview-card"
+                        key={`drop-ext-${idx}`}
+                        style={{
+                          left: box.x,
+                          top: box.y,
+                          width: box.w,
+                          height: box.h,
+                          zIndex: previewZ,
+                        }}
+                      >
+                        <SbIcon name="image-fallback" size={36} />
+                      </div>
+                    );
+                  });
+                })()}
               </div>
 
               {!hideUi && !editingNodeId && selectedItems.length > 0 && (() => {
@@ -3117,6 +3369,7 @@ export function App() {
                 const railLeft = Math.max(8, Math.min(stageSize.width - 42, Math.round(topRight.x + 8)));
                 const railTop = Math.max(8, Math.min(stageSize.height - 68, Math.round(topRight.y)));
                 const allLocked = selectedItems.every((it) => it.locked);
+                const hasUnlocked = selectedItems.some((it) => !it.locked);
                 return (
                   <div
                     className="sb-selection-rail"
@@ -3138,22 +3391,24 @@ export function App() {
                     >
                       <SbIcon name={allLocked ? 'lock' : 'unlock'} size={14} />
                     </button>
-                    <button
-                      aria-label={translate(locale, 'deleteSelected')}
-                      className="sb-icon-btn sb-icon-btn--sm is-danger"
-                      data-tip={translate(locale, 'deleteSelected')}
-                      onClick={() => {
-                        const remaining = items.filter((it) => !selectedIds.has(it.id) || it.locked);
-                        if (remaining.length !== items.length) {
-                          commitItems(remaining, true);
-                        }
-                        setSelectedIds(new Set());
-                      }}
-                      title={translate(locale, 'deleteSelected')}
-                      type="button"
-                    >
-                      <SbIcon name="trash" size={14} />
-                    </button>
+                    {hasUnlocked && (
+                      <button
+                        aria-label={translate(locale, 'deleteSelected')}
+                        className="sb-icon-btn sb-icon-btn--sm is-danger"
+                        data-tip={translate(locale, 'deleteSelected')}
+                        onClick={() => {
+                          const remaining = items.filter((it) => !selectedIds.has(it.id) || it.locked);
+                          if (remaining.length !== items.length) {
+                            commitItems(remaining, true);
+                          }
+                          setSelectedIds(new Set());
+                        }}
+                        title={translate(locale, 'deleteSelected')}
+                        type="button"
+                      >
+                        <SbIcon name="trash" size={14} />
+                      </button>
+                    )}
                   </div>
                 );
               })()}
@@ -3169,7 +3424,6 @@ export function App() {
                   eraserSize={eraserSize}
                   fillColor={fillColor}
                   fontSize={fontSize}
-                  lineCurved={lineCurved}
                   lineDashStyle={lineDashStyle}
                   lineEndHead={lineEndHead}
                   lineStartHead={lineStartHead}
@@ -3204,7 +3458,6 @@ export function App() {
                       if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
                     }
                   }}
-                  onChangeLineCurved={setLineCurved}
                   onChangeLineDashStyle={(dash) => {
                     setLineDashStyle(dash);
                     if (selectedIds.size > 0) {
@@ -3279,29 +3532,9 @@ export function App() {
                       if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
                     }
                   }}
-                  onDistribute={(axis) => commitItems(distributeItems(items, selectedIds, axis), true)}
+                  onAutoArrange={(style) => commitItems(arrangeItemsAuto(items, selectedIds, style), true)}
                   onExtractPalette={handleExtractPalette}
                   onToggleCrop={(id) => setCroppingId((cur) => (cur === id ? null : id))}
-                  onToggleSelectedCurve={() => {
-                    const itemsById = new Map(items.map((it) => [it.id, it]));
-                    const next = items.map((it) => {
-                      if (!selectedIds.has(it.id) || it.locked) return it;
-                      if (it.kind === 'shape' && (it.shape === 'line' || it.shape === 'arrow' || it.shape === 'double-arrow')) {
-                        return it.controlPoint
-                          ? { ...it, controlPoint: null }
-                          : { ...it, controlPoint: defaultCurveControlPoint(it.x, it.y, it.x + it.w, it.y + it.h) };
-                      }
-                      if (it.kind === 'connector') {
-                        const p1 = resolveAnchorPoint(it.from, itemsById);
-                        const p2 = resolveAnchorPoint(it.to, itemsById);
-                        return it.controlPoint
-                          ? { ...it, controlPoint: null }
-                          : { ...it, controlPoint: defaultCurveControlPoint(p1.x, p1.y, p2.x, p2.y) };
-                      }
-                      return it;
-                    });
-                    if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
-                  }}
                   onUpdateSelected={(patch, commit = true) => {
                     const lockPatch = 'locked' in patch;
                     const next = items.map((it) => (
@@ -3410,6 +3643,13 @@ export function App() {
           <LibraryDrawer
             locale={locale}
             onClose={() => setLibraryDrawerOpen(false)}
+            onDragAssetEnd={() => {
+              draggingLibraryAssetRef.current = null;
+              setDragPreview(null);
+            }}
+            onDragAssetStart={(asset) => {
+              draggingLibraryAssetRef.current = asset;
+            }}
             onInsertAsset={(asset) => {
               insertLinkedAssets([asset]);
               showToast(translate(locale, 'pasteAssetsToast', { count: 1 }));

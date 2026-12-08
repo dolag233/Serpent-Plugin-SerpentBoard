@@ -297,6 +297,7 @@ export function AnnotationNodes({
                       className={`sb-resize-handle is-${handle}`}
                       key={handle}
                       onMouseDown={(e) => {
+                        if (e.button !== 0) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);
@@ -321,6 +322,7 @@ export function AnnotationNodes({
                 if (!item.locked) onChangeEditingId(item.id);
               }}
               onMouseDown={(e) => {
+                if (e.button !== 0) return;
                 if (isEditing) {
                   e.stopPropagation();
                   return;
@@ -364,6 +366,7 @@ export function AnnotationNodes({
                       className={`sb-resize-handle is-${handle}`}
                       key={handle}
                       onMouseDown={(e) => {
+                        if (e.button !== 0) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);
@@ -407,6 +410,7 @@ export function AnnotationNodes({
                 if (!item.locked) onChangeEditingId(item.id);
               }}
               onMouseDown={(e) => {
+                if (e.button !== 0) return;
                 if (isEditing) {
                   e.stopPropagation();
                   return;
@@ -455,6 +459,7 @@ export function AnnotationNodes({
                       className={`sb-resize-handle is-${handle}`}
                       key={handle}
                       onMouseDown={(e) => {
+                        if (e.button !== 0) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);
@@ -506,6 +511,7 @@ export function AnnotationNodes({
                       className={`sb-resize-handle is-${handle}`}
                       key={handle}
                       onMouseDown={(e) => {
+                        if (e.button !== 0) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);
@@ -529,6 +535,7 @@ export function AnnotationNodes({
               if (!item.locked) onChangeEditingId(item.id);
             }}
             onMouseDown={(e) => {
+              if (e.button !== 0) return;
               if (isEditing) {
                 e.stopPropagation();
                 return;

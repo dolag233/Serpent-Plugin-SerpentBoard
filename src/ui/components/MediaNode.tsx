@@ -444,6 +444,7 @@ export const MediaNode = memo(function MediaNode({
               className={`sb-resize-handle is-${handle}${isCropping ? ' is-crop' : ''}`}
               key={handle}
               onMouseDown={(e) => {
+                if (e.button !== 0) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onStartResize(e, item, handle);
