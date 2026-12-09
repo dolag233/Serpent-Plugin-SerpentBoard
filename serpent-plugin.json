@@ -18,7 +18,7 @@
   "license": "MIT",
   "repository": "https://github.com/dolag233/Serpent-Plugin-SerpentBoard",
   "engines": {
-    "serpent": ">=0.3.0 <1.0.0",
+    "serpent": ">=0.3.12 <1.0.0",
     "pluginApi": 1
   },
   "runtime": {
