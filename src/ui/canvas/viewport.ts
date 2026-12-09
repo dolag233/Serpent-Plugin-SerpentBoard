@@ -207,3 +207,63 @@ export function fitBoundsInViewport(
 export function rectsIntersect(a: WorldBounds, b: WorldBounds): boolean {
   return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
 }
+
+export interface BoardWheelSample {
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly deltaX: number;
+  readonly deltaY: number;
+  readonly deltaMode: number;
+  readonly wheelDeltaY?: number;
+}
+
+export interface BoardWheelSessionState {
+  lastIntent: 'pan' | 'zoom' | null;
+  lastEventAt: number;
+}
+
+const WHEEL_SESSION_LOCK_MS = 200;
+
+/**
+ * Distinguish trackpad two-finger pan / pinch-zoom from discrete mouse wheel zoom.
+ * On macOS, an active two-finger pan stream stays locked to `pan` for a short window
+ * so high-velocity inertial vertical flings do not suddenly flip into zoom.
+ */
+export function classifyBoardWheelGesture(
+  sample: BoardWheelSample,
+  state: BoardWheelSessionState,
+  isMac: boolean,
+  nowMs: number = Date.now(),
+): 'pan' | 'zoom' {
+  const absX = Math.abs(sample.deltaX);
+  const absY = Math.abs(sample.deltaY);
+  let intent: 'pan' | 'zoom';
+
+  if (sample.ctrlKey || sample.metaKey) {
+    intent = absX > absY * 2 ? 'pan' : 'zoom';
+  } else if (sample.deltaMode !== 0) {
+    intent = 'zoom';
+  } else if (isMac && state.lastIntent === 'pan' && nowMs - state.lastEventAt <= WHEEL_SESSION_LOCK_MS) {
+    intent = 'pan';
+  } else if (isMac) {
+    const hasTrackpadWheelDelta = typeof sample.wheelDeltaY === 'number'
+      && Number.isFinite(sample.wheelDeltaY)
+      && sample.wheelDeltaY !== 0
+      && (Math.abs(sample.wheelDeltaY) < 120 || sample.wheelDeltaY % 120 !== 0);
+    const isPan = sample.deltaX !== 0
+      || !Number.isInteger(sample.deltaX)
+      || !Number.isInteger(sample.deltaY)
+      || absY < 40
+      || hasTrackpadWheelDelta;
+    intent = isPan ? 'pan' : 'zoom';
+  } else {
+    const isPan = sample.deltaX !== 0
+      || !Number.isInteger(sample.deltaX)
+      || !Number.isInteger(sample.deltaY);
+    intent = isPan ? 'pan' : 'zoom';
+  }
+
+  state.lastIntent = intent;
+  state.lastEventAt = nowMs;
+  return intent;
+}

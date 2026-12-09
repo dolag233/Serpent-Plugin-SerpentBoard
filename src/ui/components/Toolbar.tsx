@@ -12,7 +12,7 @@ interface ToolbarProps {
 const TOOL_GROUPS: ReadonlyArray<ReadonlyArray<{ id: ToolId; icon: SbIconName; labelKey: MessageKey; shortcut: string }>> = [
   [
     { id: 'select', icon: 'select', labelKey: 'toolSelect', shortcut: 'V' },
-    { id: 'hand', icon: 'hand', labelKey: 'toolHand', shortcut: 'H' },
+    { id: 'hand', icon: 'hand', labelKey: 'toolHand', shortcut: 'Space' },
   ],
   [
     { id: 'pen', icon: 'pen', labelKey: 'toolPen', shortcut: 'P' },

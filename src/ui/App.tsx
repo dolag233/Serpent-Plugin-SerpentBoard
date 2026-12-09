@@ -49,6 +49,7 @@ import {
   filterUnlockedSelectionIds,
 } from './canvas/modifiers';
 import {
+  classifyBoardWheelGesture,
   fitBoundsInViewport,
   getCombinedBounds,
   getItemBounds,
@@ -56,6 +57,7 @@ import {
   screenToWorld,
   worldToScreen,
   zoomAtScreenPoint,
+  type BoardWheelSessionState,
   type WorldBounds,
 } from './canvas/viewport';
 import { AnnotationNodes } from './components/AnnotationNodes';
@@ -98,7 +100,6 @@ const IS_MAC = typeof navigator !== 'undefined' && /mac/i.test(navigator.platfor
 
 const TOOL_SHORTCUT_BY_CODE: Record<string, ToolId> = {
   KeyV: 'select',
-  KeyH: 'hand',
   KeyP: 'pen',
   KeyM: 'highlighter',
   KeyE: 'eraser',
@@ -1275,6 +1276,11 @@ export function App() {
         hostBridge.toggleHostSidePanels();
         return;
       }
+      if (!mod && !e.altKey && !e.shiftKey && !e.isComposing && !commandPaletteOpen && !pendingBoardSwitch && e.code === 'KeyH') {
+        e.preventDefault();
+        setHideUi((v) => !v);
+        return;
+      }
       const toolShortcut = !mod && !e.altKey && !e.shiftKey && !e.isComposing && !commandPaletteOpen && !pendingBoardSwitch
         ? TOOL_SHORTCUT_BY_CODE[e.code]
         : undefined;
@@ -1455,8 +1461,30 @@ export function App() {
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
+    const wheelSession: BoardWheelSessionState = { lastIntent: null, lastEventAt: 0 };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      const wheelDeltaY = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
+      const intent = classifyBoardWheelGesture(
+        {
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          deltaX: e.deltaX,
+          deltaY: e.deltaY,
+          deltaMode: e.deltaMode,
+          ...(typeof wheelDeltaY === 'number' ? { wheelDeltaY } : {}),
+        },
+        wheelSession,
+        IS_MAC,
+      );
+      if (intent === 'pan') {
+        setViewport((vp) => ({
+          ...vp,
+          x: vp.x - e.deltaX,
+          y: vp.y - e.deltaY,
+        }));
+        return;
+      }
       const rect = el.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -1466,7 +1494,7 @@ export function App() {
           ? e.deltaY * 400
           : e.deltaY;
       const clamped = Math.max(-240, Math.min(240, rawDelta));
-      const sensitivity = e.ctrlKey ? 0.008 : 0.0018;
+      const sensitivity = (e.ctrlKey || e.metaKey) ? 0.008 : 0.0018;
       const factor = Math.exp(-clamped * sensitivity);
       setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
     };

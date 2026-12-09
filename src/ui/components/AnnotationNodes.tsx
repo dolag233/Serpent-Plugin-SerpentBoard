@@ -401,7 +401,7 @@ export function AnnotationNodes({
           };
           return (
             <div
-              className={`sb-node sb-text-node${item.showBackground ? ' has-bg' : ''}${selected ? ' is-selected' : ''}${item.locked ? ' is-locked' : ''}`}
+              className={`sb-node sb-text-node${item.showBackground ? ' has-bg' : ''}${selected ? ' is-selected' : ''}${item.locked ? ' is-locked' : ''}${isEditing ? ' is-editing' : ''}`}
               data-node-id={item.id}
               key={item.id}
               onDoubleClick={(e) => {

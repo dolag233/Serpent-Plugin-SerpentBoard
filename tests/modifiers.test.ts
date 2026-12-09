@@ -11,7 +11,7 @@ import {
   constrainDragDeltaAxis,
   filterUnlockedSelectionIds,
 } from '../src/ui/canvas/modifiers';
-import { getItemBounds } from '../src/ui/canvas/viewport';
+import { classifyBoardWheelGesture, getItemBounds, type BoardWheelSessionState } from '../src/ui/canvas/viewport';
 import type { AssetSummary, BoardItem } from '../src/ui/types';
 
 describe('SerpentBoard modifier geometry & selection helpers', () => {
@@ -217,5 +217,57 @@ describe('SerpentBoard modifier geometry & selection helpers', () => {
     expect(textItem.h).toBe(36);
     const shrunk = { ...textItem, fontSize: 18 };
     expect(getItemBounds(shrunk).height).toBe(38);
+  });
+
+  it('distinguishes macOS trackpad pan/pinch from discrete mouse wheel zoom and locks active pan inertia', () => {
+    const macState: BoardWheelSessionState = { lastIntent: null, lastEventAt: 0 };
+    expect(
+      classifyBoardWheelGesture(
+        { ctrlKey: false, metaKey: false, deltaX: 0, deltaY: 12, deltaMode: 0, wheelDeltaY: -36 },
+        macState,
+        true,
+        1000,
+      ),
+    ).toBe('pan');
+
+    // High-velocity inertial vertical fling within 200ms stays locked to pan
+    expect(
+      classifyBoardWheelGesture(
+        { ctrlKey: false, metaKey: false, deltaX: 0, deltaY: 64, deltaMode: 0, wheelDeltaY: -120 },
+        macState,
+        true,
+        1050,
+      ),
+    ).toBe('pan');
+
+    // Trackpad pinch still zooms even right after pan
+    expect(
+      classifyBoardWheelGesture(
+        { ctrlKey: true, metaKey: false, deltaX: 0, deltaY: -14, deltaMode: 0 },
+        macState,
+        true,
+        1080,
+      ),
+    ).toBe('zoom');
+
+    // Fresh discrete mouse wheel tick after idle zooms on both macOS and Windows
+    expect(
+      classifyBoardWheelGesture(
+        { ctrlKey: false, metaKey: false, deltaX: 0, deltaY: 120, deltaMode: 0, wheelDeltaY: -120 },
+        macState,
+        true,
+        1400,
+      ),
+    ).toBe('zoom');
+
+    const winState: BoardWheelSessionState = { lastIntent: null, lastEventAt: 0 };
+    expect(
+      classifyBoardWheelGesture(
+        { ctrlKey: false, metaKey: false, deltaX: 0, deltaY: 100, deltaMode: 0, wheelDeltaY: -120 },
+        winState,
+        false,
+        1000,
+      ),
+    ).toBe('zoom');
   });
 });

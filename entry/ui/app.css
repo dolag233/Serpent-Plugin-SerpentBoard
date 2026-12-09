@@ -409,6 +409,10 @@ body,
 .sb-stage.is-tool-text {
   cursor: text;
 }
+.sb-stage.is-tool-text .sb-text-node:not(.is-locked):not(.is-editing),
+.sb-stage.is-tool-text .sb-text-node:not(.is-locked):not(.is-editing) .sb-text-content {
+  cursor: move;
+}
 .sb-stage.is-tool-eraser {
   cursor: crosshair;
 }

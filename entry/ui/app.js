@@ -15106,6 +15106,29 @@
   function rectsIntersect(a, b) {
     return a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
   }
+  var WHEEL_SESSION_LOCK_MS = 200;
+  function classifyBoardWheelGesture(sample, state, isMac, nowMs = Date.now()) {
+    const absX = Math.abs(sample.deltaX);
+    const absY = Math.abs(sample.deltaY);
+    let intent;
+    if (sample.ctrlKey || sample.metaKey) {
+      intent = absX > absY * 2 ? "pan" : "zoom";
+    } else if (sample.deltaMode !== 0) {
+      intent = "zoom";
+    } else if (isMac && state.lastIntent === "pan" && nowMs - state.lastEventAt <= WHEEL_SESSION_LOCK_MS) {
+      intent = "pan";
+    } else if (isMac) {
+      const hasTrackpadWheelDelta = typeof sample.wheelDeltaY === "number" && Number.isFinite(sample.wheelDeltaY) && sample.wheelDeltaY !== 0 && (Math.abs(sample.wheelDeltaY) < 120 || sample.wheelDeltaY % 120 !== 0);
+      const isPan = sample.deltaX !== 0 || !Number.isInteger(sample.deltaX) || !Number.isInteger(sample.deltaY) || absY < 40 || hasTrackpadWheelDelta;
+      intent = isPan ? "pan" : "zoom";
+    } else {
+      const isPan = sample.deltaX !== 0 || !Number.isInteger(sample.deltaX) || !Number.isInteger(sample.deltaY);
+      intent = isPan ? "pan" : "zoom";
+    }
+    state.lastIntent = intent;
+    state.lastEventAt = nowMs;
+    return intent;
+  }
 
   // src/ui/canvas/layout.ts
   function computeSnapDelta(movingBounds, otherItems, thresholdWorld) {
@@ -16439,7 +16462,7 @@
       deleteSelected: "\u5220\u9664\u9009\u4E2D (Backspace)",
       extractPalette: "\u63D0\u53D6\u8272\u5361",
       toolSelect: "\u9009\u62E9 / \u6846\u9009",
-      toolHand: "\u6293\u624B\u5E73\u79FB (Space)",
+      toolHand: "\u6293\u624B\u5E73\u79FB",
       toolPen: "\u753B\u7B14",
       toolHighlighter: "\u8367\u5149\u7B14",
       toolEraser: "\u6A61\u76AE\u64E6",
@@ -16540,8 +16563,8 @@
       stickyDefaultText: "\u53CC\u51FB\u7F16\u8F91\u4FBF\u7B7E",
       textDefaultText: "\u53CC\u51FB\u7F16\u8F91\u6587\u672C",
       swatchDefaultTitle: "\u914D\u8272\u65B9\u6848",
-      hideUi: "\u9690\u85CF\u754C\u9762",
-      showUi: "\u663E\u793A\u754C\u9762",
+      hideUi: "\u9690\u85CF\u754C\u9762 (H)",
+      showUi: "\u663E\u793A\u754C\u9762 (H)",
       collapseLabel: "\u6536\u8D77",
       folderFilterAll: "\u5168\u90E8\u6587\u4EF6\u5939",
       collectionFilterAll: "\u5168\u90E8\u5408\u96C6",
@@ -16639,7 +16662,7 @@
       deleteSelected: "Delete Selected (Backspace)",
       extractPalette: "Extract Palette",
       toolSelect: "Select / Marquee",
-      toolHand: "Pan (Space)",
+      toolHand: "Pan",
       toolPen: "Pen",
       toolHighlighter: "Highlighter",
       toolEraser: "Eraser",
@@ -16740,8 +16763,8 @@
       stickyDefaultText: "Double-click to edit note",
       textDefaultText: "Double-click to edit text",
       swatchDefaultTitle: "Color Palette",
-      hideUi: "Hide UI",
-      showUi: "Show UI",
+      hideUi: "Hide UI (H)",
+      showUi: "Show UI (H)",
       collapseLabel: "Collapse",
       folderFilterAll: "All Folders",
       collectionFilterAll: "All Collections",
@@ -17125,7 +17148,7 @@
         return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
           "div",
           {
-            className: `sb-node sb-text-node${item.showBackground ? " has-bg" : ""}${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}`,
+            className: `sb-node sb-text-node${item.showBackground ? " has-bg" : ""}${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}${isEditing ? " is-editing" : ""}`,
             "data-node-id": item.id,
             onDoubleClick: (e) => {
               e.preventDefault();
@@ -20759,7 +20782,7 @@
   var TOOL_GROUPS = [
     [
       { id: "select", icon: "select", labelKey: "toolSelect", shortcut: "V" },
-      { id: "hand", icon: "hand", labelKey: "toolHand", shortcut: "H" }
+      { id: "hand", icon: "hand", labelKey: "toolHand", shortcut: "Space" }
     ],
     [
       { id: "pen", icon: "pen", labelKey: "toolPen", shortcut: "P" },
@@ -21326,7 +21349,6 @@
   var IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
   var TOOL_SHORTCUT_BY_CODE = {
     KeyV: "select",
-    KeyH: "hand",
     KeyP: "pen",
     KeyM: "highlighter",
     KeyE: "eraser",
@@ -22335,6 +22357,11 @@
           hostBridge.toggleHostSidePanels();
           return;
         }
+        if (!mod && !e.altKey && !e.shiftKey && !e.isComposing && !commandPaletteOpen && !pendingBoardSwitch && e.code === "KeyH") {
+          e.preventDefault();
+          setHideUi((v) => !v);
+          return;
+        }
         const toolShortcut = !mod && !e.altKey && !e.shiftKey && !e.isComposing && !commandPaletteOpen && !pendingBoardSwitch ? TOOL_SHORTCUT_BY_CODE[e.code] : void 0;
         if (toolShortcut) {
           e.preventDefault();
@@ -22506,14 +22533,36 @@
     (0, import_react12.useEffect)(() => {
       const el = stageRef.current;
       if (!el) return;
+      const wheelSession = { lastIntent: null, lastEventAt: 0 };
       const onWheel = (e) => {
         e.preventDefault();
+        const wheelDeltaY = e.wheelDeltaY;
+        const intent = classifyBoardWheelGesture(
+          {
+            ctrlKey: e.ctrlKey,
+            metaKey: e.metaKey,
+            deltaX: e.deltaX,
+            deltaY: e.deltaY,
+            deltaMode: e.deltaMode,
+            ...typeof wheelDeltaY === "number" ? { wheelDeltaY } : {}
+          },
+          wheelSession,
+          IS_MAC
+        );
+        if (intent === "pan") {
+          setViewport((vp) => ({
+            ...vp,
+            x: vp.x - e.deltaX,
+            y: vp.y - e.deltaY
+          }));
+          return;
+        }
         const rect = el.getBoundingClientRect();
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
         const rawDelta = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
         const clamped = Math.max(-240, Math.min(240, rawDelta));
-        const sensitivity = e.ctrlKey ? 8e-3 : 18e-4;
+        const sensitivity = e.ctrlKey || e.metaKey ? 8e-3 : 18e-4;
         const factor = Math.exp(-clamped * sensitivity);
         setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
       };
