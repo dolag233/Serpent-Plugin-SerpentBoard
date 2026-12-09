@@ -1,4 +1,5 @@
 import type { AssetSummary, BoardItem } from '../types';
+import { computeSnapDelta, type SnapGuide } from './layout';
 import type { WorldBounds } from './viewport';
 
 export interface BoxRect {
@@ -279,6 +280,56 @@ export function computeExternalFileBounds(
     y: Math.round(origin.y - totalH / 2 + row * stepY),
     w,
     h,
+  };
+}
+
+/**
+ * Computes snapped world origin and alignment guides when dragging an asset or
+ * external media file(s) onto the board canvas.
+ */
+export function computeSnappedDropPlacement(input: {
+  origin: { x: number; y: number };
+  otherItems: readonly BoardItem[];
+  thresholdWorld: number;
+  snapEnabled: boolean;
+  asset?: AssetSummary | null;
+  externalCount?: number;
+}): { world: { x: number; y: number }; guides: SnapGuide[] } {
+  if (!input.snapEnabled || input.otherItems.length === 0) {
+    return { world: input.origin, guides: [] };
+  }
+  let movingBounds: WorldBounds | null = null;
+  if (input.asset) {
+    movingBounds = computeLinkedInsertSlots([input.asset], input.origin)[0]?.bounds ?? null;
+  } else if ((input.externalCount ?? 0) > 0) {
+    const count = Math.min(9, input.externalCount!);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < count; i += 1) {
+      const box = computeExternalFileBounds(count, i, input.origin, 'image');
+      minX = Math.min(minX, box.x);
+      minY = Math.min(minY, box.y);
+      maxX = Math.max(maxX, box.x + box.w);
+      maxY = Math.max(maxY, box.y + box.h);
+    }
+    movingBounds = {
+      minX,
+      minY,
+      maxX,
+      maxY,
+      width: Math.max(1, maxX - minX),
+      height: Math.max(1, maxY - minY),
+    };
+  }
+  if (!movingBounds) {
+    return { world: input.origin, guides: [] };
+  }
+  const snap = computeSnapDelta(movingBounds, input.otherItems, input.thresholdWorld);
+  return {
+    world: { x: input.origin.x + snap.dx, y: input.origin.y + snap.dy },
+    guides: snap.guides,
   };
 }
 

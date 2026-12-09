@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 
 import { hostBridge } from '../bridge';
 import type { Locale } from '../i18n';
@@ -11,8 +11,11 @@ interface LibraryDrawerProps {
   locale: Locale;
   onClose: () => void;
   onInsertAsset: (asset: AssetSummary) => void;
-  onDragAssetStart?: (asset: AssetSummary) => void;
-  onDragAssetEnd?: () => void;
+  onPointerDragAsset?: (
+    asset: AssetSummary,
+    startEvent: ReactMouseEvent<HTMLButtonElement>,
+    onDragStarted: () => void,
+  ) => void;
 }
 
 function LibraryThumb({ asset }: { asset: AssetSummary }) {
@@ -35,6 +38,7 @@ function LibraryThumb({ asset }: { asset: AssetSummary }) {
     <img
       alt={asset.displayName}
       decoding="async"
+      draggable={false}
       loading="lazy"
       onError={() => setStage((cur) => (cur === 'thumbnail' ? 'preview' : 'fallback'))}
       src={hostBridge.buildLibraryMediaUrl(stage, asset.assetId)}
@@ -42,7 +46,8 @@ function LibraryThumb({ asset }: { asset: AssetSummary }) {
   );
 }
 
-export function LibraryDrawer({ open, locale, onClose, onInsertAsset, onDragAssetStart, onDragAssetEnd }: LibraryDrawerProps) {
+export function LibraryDrawer({ open, locale, onClose, onInsertAsset, onPointerDragAsset }: LibraryDrawerProps) {
+  const suppressNextClickRef = useRef(false);
   const [query, setQuery] = useState('');
   const [folderId, setFolderId] = useState('');
   const [collectionId, setCollectionId] = useState('');
@@ -224,14 +229,21 @@ export function LibraryDrawer({ open, locale, onClose, onInsertAsset, onDragAsse
           items.map((asset) => (
             <button
               className="sb-drawer-card"
-              draggable
               key={asset.assetId}
-              onClick={() => onInsertAsset(asset)}
-              onDragStart={(e) => {
-                e.dataTransfer.setData('application/x-serpentboard-asset', JSON.stringify(asset));
-                onDragAssetStart?.(asset);
+              onClick={() => {
+                if (suppressNextClickRef.current) {
+                  suppressNextClickRef.current = false;
+                  return;
+                }
+                onInsertAsset(asset);
               }}
-              onDragEnd={() => onDragAssetEnd?.()}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                suppressNextClickRef.current = false;
+                onPointerDragAsset?.(asset, e, () => {
+                  suppressNextClickRef.current = true;
+                });
+              }}
               title={`${asset.displayName} — ${translate(locale, 'addToBoard')}`}
               type="button"
             >

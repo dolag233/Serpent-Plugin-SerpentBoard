@@ -106,30 +106,67 @@
     "settings": [
       {
         "id": "show-grid",
-        "title": "默认显示画布点阵网格 / Show canvas dot grid",
+        "title": "Show canvas dot grid by default",
+        "titleLocales": {
+          "zh-CN": "默认显示画布点阵网格",
+          "en": "Show canvas dot grid by default"
+        },
         "type": "boolean",
         "default": true
       },
       {
         "id": "snap-to-guides",
-        "title": "默认启用智能对齐参考线 / Enable smart alignment guides",
+        "title": "Enable smart alignment guides by default",
+        "titleLocales": {
+          "zh-CN": "默认启用智能对齐参考线",
+          "en": "Enable smart alignment guides by default"
+        },
         "type": "boolean",
         "default": true
       },
       {
         "id": "auto-save-interval-ms",
-        "title": "自动保存间隔 / Auto-save interval",
+        "title": "Auto-save interval",
+        "titleLocales": {
+          "zh-CN": "自动保存间隔",
+          "en": "Auto-save interval"
+        },
         "type": "select",
         "default": "0",
         "options": [
-          { "value": "0", "label": "关闭 / Off" },
-          { "value": "2000", "label": "2 秒 / 2 seconds" },
-          { "value": "5000", "label": "5 秒 / 5 seconds" }
+          {
+            "value": "0",
+            "label": "Off",
+            "labelLocales": {
+              "zh-CN": "关闭",
+              "en": "Off"
+            }
+          },
+          {
+            "value": "2000",
+            "label": "2 seconds",
+            "labelLocales": {
+              "zh-CN": "2 秒",
+              "en": "2 seconds"
+            }
+          },
+          {
+            "value": "5000",
+            "label": "5 seconds",
+            "labelLocales": {
+              "zh-CN": "5 秒",
+              "en": "5 seconds"
+            }
+          }
         ]
       },
       {
         "id": "paste-external-as-library-asset",
-        "title": "外部拖入或粘贴图片/视频时自动导入资源库 / Auto-import external pasted/dropped media",
+        "title": "Auto-import external pasted or dropped media into library",
+        "titleLocales": {
+          "zh-CN": "外部拖入或粘贴图片/视频时自动导入资源库",
+          "en": "Auto-import external pasted or dropped media into library"
+        },
         "type": "boolean",
         "default": false
       }

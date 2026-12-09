@@ -44,6 +44,7 @@ import {
   computeModifiedBoxDraw,
   computeModifiedLineSegment,
   computeModifiedResizeBox,
+  computeSnappedDropPlacement,
   constrainDragDeltaAxis,
   filterUnlockedSelectionIds,
 } from './canvas/modifiers';
@@ -1995,11 +1996,9 @@ export function App() {
       beginEditNode(null);
     }
 
-    if ((activeTool === 'text' && item.kind === 'text') || (activeTool === 'sticky' && item.kind === 'sticky')) {
-      e.preventDefault();
-      beginEditNode(item.id);
-      return;
-    }
+    const enterEditOnClick =
+      (activeTool === 'text' && item.kind === 'text')
+      || (activeTool === 'sticky' && item.kind === 'sticky');
 
     const baseItems = itemsRef.current;
     const dragIds = filterUnlockedSelectionIds(baseItems, nextSelected);
@@ -2021,9 +2020,12 @@ export function App() {
     let moved = false;
 
     const onMove = (ev: MouseEvent) => {
+      if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 3) {
+        moved = true;
+      }
+      if (!moved) return;
       const rawDx = (ev.clientX - startX) / viewportRef.current.zoom;
       const rawDy = (ev.clientY - startY) / viewportRef.current.zoom;
-      if (Math.hypot(rawDx, rawDy) > 1) moved = true;
       let { dx, dy } = constrainDragDeltaAxis(rawDx, rawDy, moved && ev.shiftKey);
 
       if (snapEnabled && baseBounds) {
@@ -2051,6 +2053,10 @@ export function App() {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       setSnapGuides([]);
+      if (!moved && enterEditOnClick) {
+        beginEditNode(item.id);
+        return;
+      }
       if (moved) {
         let finalItems = itemsRef.current;
         if (item.kind !== 'frame') {
@@ -2394,8 +2400,100 @@ export function App() {
     window.addEventListener('mouseup', onUp);
   }, [croppingId, snapEnabled]);
 
+  const handleStartLibraryAssetDrag = useCallback((
+    asset: AssetSummary,
+    startEvent: ReactMouseEvent<HTMLButtonElement>,
+    onDragStarted: () => void,
+  ) => {
+    if (!boardDoc) return;
+    const startX = startEvent.clientX;
+    const startY = startEvent.clientY;
+    let dragging = false;
+    let lastDropWorld: { x: number; y: number } | null = null;
+
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', onBlur);
+      draggingLibraryAssetRef.current = null;
+      setDragPreview(null);
+      setSnapGuides([]);
+    };
+
+    const updatePlacement = (clientX: number, clientY: number) => {
+      const stageEl = stageRef.current;
+      if (!stageEl) {
+        lastDropWorld = null;
+        setDragPreview(null);
+        setSnapGuides([]);
+        return;
+      }
+      const rect = stageEl.getBoundingClientRect();
+      const insideStage = clientX >= rect.left && clientX <= rect.right && clientY >= rect.top && clientY <= rect.bottom;
+      const overDrawer = Boolean(document.elementFromPoint(clientX, clientY)?.closest('.sb-drawer'));
+      if (!insideStage || overDrawer) {
+        lastDropWorld = null;
+        setDragPreview(null);
+        setSnapGuides([]);
+        return;
+      }
+      const world = screenToWorld(viewportRef.current, clientX - rect.left, clientY - rect.top);
+      const snapped = computeSnappedDropPlacement({
+        origin: world,
+        otherItems: itemsRef.current,
+        thresholdWorld: 8 / viewportRef.current.zoom,
+        snapEnabled,
+        asset,
+      });
+      lastDropWorld = snapped.world;
+      setSnapGuides(snapped.guides);
+      setDragPreview({ world: snapped.world, asset, externalCount: 0 });
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      if (!dragging) {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= 4) return;
+        dragging = true;
+        draggingLibraryAssetRef.current = asset;
+        onDragStarted();
+        window.getSelection()?.removeAllRanges();
+      }
+      updatePlacement(ev.clientX, ev.clientY);
+    };
+
+    const onUp = (ev: MouseEvent) => {
+      if (dragging) updatePlacement(ev.clientX, ev.clientY);
+      const dropWorld = lastDropWorld;
+      cleanup();
+      if (dragging && dropWorld !== null) {
+        insertLinkedAssets([asset], dropWorld);
+      }
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        dragging = false;
+        lastDropWorld = null;
+        cleanup();
+      }
+    };
+
+    const onBlur = () => {
+      dragging = false;
+      lastDropWorld = null;
+      cleanup();
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', onBlur);
+  }, [boardDoc, insertLinkedAssets, snapEnabled]);
+
   const handleDrop = (e: ReactDragEvent) => {
     setDragPreview(null);
+    setSnapGuides([]);
     const draggingAsset = draggingLibraryAssetRef.current;
     draggingLibraryAssetRef.current = null;
     if (!stageRef.current || !boardDoc) return;
@@ -2406,19 +2504,40 @@ export function App() {
     if (assetJson) {
       try {
         const asset = JSON.parse(assetJson) as AssetSummary;
-        insertLinkedAssets([asset], world);
+        const snapped = computeSnappedDropPlacement({
+          origin: world,
+          otherItems: itemsRef.current,
+          thresholdWorld: 8 / viewportRef.current.zoom,
+          snapEnabled,
+          asset,
+        });
+        insertLinkedAssets([asset], snapped.world);
         return;
       } catch {
         // Ignore invalid payload
       }
     }
     if (draggingAsset && e.dataTransfer.files.length === 0) {
-      insertLinkedAssets([draggingAsset], world);
+      const snapped = computeSnappedDropPlacement({
+        origin: world,
+        otherItems: itemsRef.current,
+        thresholdWorld: 8 / viewportRef.current.zoom,
+        snapEnabled,
+        asset: draggingAsset,
+      });
+      insertLinkedAssets([draggingAsset], snapped.world);
       return;
     }
     const files = Array.from(e.dataTransfer.files);
     if (files.length > 0) {
-      void insertExternalFiles(files, world);
+      const snapped = computeSnappedDropPlacement({
+        origin: world,
+        otherItems: itemsRef.current,
+        thresholdWorld: 8 / viewportRef.current.zoom,
+        snapEnabled,
+        externalCount: files.length,
+      });
+      void insertExternalFiles(files, snapped.world);
     }
   };
 
@@ -3097,6 +3216,7 @@ export function App() {
             const related = e.relatedTarget as Node | null;
             if (!related || !e.currentTarget.contains(related)) {
               setDragPreview(null);
+              setSnapGuides([]);
             }
           }}
           onDragOver={(e) => {
@@ -3111,7 +3231,16 @@ export function App() {
               externalCount = Math.max(1, itemsList.length);
             }
             if (asset || externalCount > 0) {
-              setDragPreview({ world, asset, externalCount });
+              const snapped = computeSnappedDropPlacement({
+                origin: world,
+                otherItems: itemsRef.current,
+                thresholdWorld: 8 / viewportRef.current.zoom,
+                snapEnabled,
+                asset,
+                externalCount,
+              });
+              setSnapGuides(snapped.guides);
+              setDragPreview({ world: snapped.world, asset, externalCount });
             }
           }}
           onDrop={handleDrop}
@@ -3447,7 +3576,6 @@ export function App() {
                           return {
                             ...it,
                             fontSize: nextSize,
-                            h: Math.max(it.h, Math.ceil(nextSize * 1.4) + 12),
                           };
                         }
                         if (it.kind === 'sticky') {
@@ -3643,17 +3771,11 @@ export function App() {
           <LibraryDrawer
             locale={locale}
             onClose={() => setLibraryDrawerOpen(false)}
-            onDragAssetEnd={() => {
-              draggingLibraryAssetRef.current = null;
-              setDragPreview(null);
-            }}
-            onDragAssetStart={(asset) => {
-              draggingLibraryAssetRef.current = asset;
-            }}
             onInsertAsset={(asset) => {
               insertLinkedAssets([asset]);
               showToast(translate(locale, 'pasteAssetsToast', { count: 1 }));
             }}
+            onPointerDragAsset={handleStartLibraryAssetDrag}
             open={libraryDrawerOpen}
           />
         )}

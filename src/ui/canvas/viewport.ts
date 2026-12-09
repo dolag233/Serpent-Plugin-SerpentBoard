@@ -59,7 +59,6 @@ export function getItemBounds(item: BoardItem): WorldBounds {
     case 'video':
     case 'audio':
     case 'sticky':
-    case 'text':
     case 'swatch':
     case 'frame':
       return {
@@ -70,6 +69,17 @@ export function getItemBounds(item: BoardItem): WorldBounds {
         width: item.w,
         height: item.h,
       };
+    case 'text': {
+      const effectiveHeight = Math.max(item.h, Math.ceil(item.fontSize * 1.4) + 12);
+      return {
+        minX: item.x,
+        minY: item.y,
+        maxX: item.x + item.w,
+        maxY: item.y + effectiveHeight,
+        width: item.w,
+        height: effectiveHeight,
+      };
+    }
     case 'shape': {
       let minX = Math.min(item.x, item.x + item.w);
       let minY = Math.min(item.y, item.y + item.h);

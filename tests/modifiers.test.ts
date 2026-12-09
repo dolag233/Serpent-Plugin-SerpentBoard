@@ -7,9 +7,11 @@ import {
   computeModifiedBoxDraw,
   computeModifiedLineSegment,
   computeModifiedResizeBox,
+  computeSnappedDropPlacement,
   constrainDragDeltaAxis,
   filterUnlockedSelectionIds,
 } from '../src/ui/canvas/modifiers';
+import { getItemBounds } from '../src/ui/canvas/viewport';
 import type { AssetSummary, BoardItem } from '../src/ui/types';
 
 describe('SerpentBoard modifier geometry & selection helpers', () => {
@@ -149,5 +151,71 @@ describe('SerpentBoard modifier geometry & selection helpers', () => {
     expect(computeArrowNudgeDelta('ArrowLeft', true)).toEqual({ dx: -10, dy: 0 });
     expect(computeArrowNudgeDelta('ArrowRight', true)).toEqual({ dx: 10, dy: 0 });
     expect(computeArrowNudgeDelta('Enter', false)).toBeNull();
+  });
+
+  it('computes snapped coordinates and alignment guides when dragging library assets or external files over existing items', () => {
+    const existing: BoardItem = {
+      id: 'existing-1',
+      kind: 'shape',
+      shape: 'rect',
+      x: 100,
+      y: 100,
+      w: 200,
+      h: 150,
+      strokeColor: '#fff',
+      fillColor: 'transparent',
+      strokeWidth: 2,
+      zIndex: 1,
+      createdAt: '',
+    };
+    const asset: AssetSummary = {
+      assetId: 'asset-drag',
+      displayName: 'ref.png',
+      relativeFilePath: 'ref.png',
+      currentRevisionId: 'rev-1',
+      mediaType: 'image',
+      byteSize: 1000,
+      modifiedAt: '',
+      availability: 'available',
+      rating: 0,
+      favorite: false,
+      deletedAt: null,
+      managedFolderId: null,
+      width: 600,
+      height: 400,
+    };
+    // Center at (253, 400) puts left edge (minX) at 103, within 8px of existing minX=100
+    const snapped = computeSnappedDropPlacement({
+      origin: { x: 253, y: 400 },
+      otherItems: [existing],
+      thresholdWorld: 8,
+      snapEnabled: true,
+      asset,
+    });
+    expect(snapped.world).toEqual({ x: 250, y: 400 });
+    expect(snapped.guides.some((guide) => guide.axis === 'x' && guide.position === 100)).toBe(true);
+  });
+
+  it('computes text bounds dynamically for large fonts without permanently altering stored text height', () => {
+    const textItem: BoardItem = {
+      id: 'text-1',
+      kind: 'text',
+      x: 50,
+      y: 60,
+      w: 220,
+      h: 36,
+      text: 'Title',
+      fontSize: 180,
+      fontWeight: 'bold',
+      color: '#fff',
+      align: 'left',
+      showBackground: false,
+      zIndex: 1,
+      createdAt: '',
+    };
+    expect(getItemBounds(textItem).height).toBe(Math.ceil(180 * 1.4) + 12);
+    expect(textItem.h).toBe(36);
+    const shrunk = { ...textItem, fontSize: 18 };
+    expect(getItemBounds(shrunk).height).toBe(38);
   });
 });

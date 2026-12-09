@@ -439,12 +439,7 @@ export function AnnotationNodes({
                   }}
                   onCancel={() => onChangeEditingId(null)}
                   onLiveChange={(val) => onUpdateItem(item.id, { text: val }, false)}
-                  onResizeHeight={(h) => {
-                    const nodeH = h + 12;
-                    if (Math.abs(nodeH - item.h) > 2) {
-                      onUpdateItem(item.id, { h: Math.max(32, nodeH) }, false);
-                    }
-                  }}
+                  onResizeHeight={() => undefined}
                   style={textStyle}
                 />
               ) : (

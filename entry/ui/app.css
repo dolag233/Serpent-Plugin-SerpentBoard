@@ -1621,6 +1621,8 @@ body,
   color: var(--sb-text);
   cursor: pointer;
   text-align: left;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .sb-drawer-card-thumb {
   position: relative;
