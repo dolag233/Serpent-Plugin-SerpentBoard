@@ -43,19 +43,19 @@ export function Toolbar({ activeTool, onSelectTool, locale }: ToolbarProps) {
           {groupIndex > 0 && <div className="sb-tool-divider" />}
           {group.map((tool) => {
             const label = translate(locale, tool.labelKey);
-            const tip = `${label} (${tool.shortcut})`;
             return (
               <button
                 aria-label={label}
                 aria-pressed={activeTool === tool.id}
                 className={`sb-tool-btn${activeTool === tool.id ? ' is-active' : ''}`}
+                data-hover-tip={label}
+                data-hover-tip-shortcut={tool.shortcut}
                 data-tool={tool.id}
                 key={tool.id}
                 onClick={() => onSelectTool(tool.id)}
                 type="button"
               >
                 <SbIcon name={tool.icon} size={16} />
-                <span className="sb-tool-tip" role="presentation">{tip}</span>
               </button>
             );
           })}

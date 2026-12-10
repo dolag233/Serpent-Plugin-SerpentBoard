@@ -107,6 +107,7 @@ export interface EmbeddedBlobEntry {
   attachmentId: string;
   blobUrl: string;
   base64?: string;
+  pendingBase64?: Promise<string>;
   fileName: string;
   mimeType: string;
   byteSize: number;
@@ -116,7 +117,7 @@ export interface EmbeddedBlobEntry {
 export interface PluginSettings {
   showGrid: boolean;
   snapToGuides: boolean;
-  autoSaveIntervalMs: number;
+  autoSaveOnEdit: boolean;
   pasteExternalAsLibraryAsset: boolean;
 }
 

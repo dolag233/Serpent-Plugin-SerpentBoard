@@ -14573,11 +14573,11 @@
   });
 
   // src/ui/main.tsx
-  var import_react13 = __toESM(require_react());
+  var import_react16 = __toESM(require_react());
   var import_client = __toESM(require_client());
 
   // src/ui/App.tsx
-  var import_react12 = __toESM(require_react());
+  var import_react15 = __toESM(require_react());
 
   // src/ui/bridge.ts
   function parseIdentityFromUrl() {
@@ -14736,6 +14736,33 @@
         "*"
       );
     }
+    openPluginSettings() {
+      window.parent.postMessage(
+        {
+          type: "plugin-ui.open-plugin-settings",
+          pluginId: this.identity.pluginId
+        },
+        "*"
+      );
+    }
+    copyImageToClipboard(dataUrl) {
+      window.parent.postMessage(
+        {
+          type: "plugin-ui.copy-image-clipboard",
+          dataUrl
+        },
+        "*"
+      );
+    }
+    writeTextToClipboard(text) {
+      window.parent.postMessage(
+        {
+          type: "plugin-ui.write-text-clipboard",
+          text
+        },
+        "*"
+      );
+    }
     invokeCommand(commandId, input, timeoutMs = 35e3) {
       const requestId = crypto.randomUUID();
       return new Promise((resolve, reject) => {
@@ -14839,6 +14866,10 @@
     }
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgSize}" height="${svgSize}" viewBox="0 0 ${svgSize} ${svgSize}">${innerSvg}</svg>`;
     return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${Math.round(center)} ${Math.round(center)}, crosshair`;
+  }
+  function buildDuplicateCursor() {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28"><path d="M10 8v15l3.6-3.4 2.4 4.8 2.1-1-2.4-4.7 4.7-.5L10 8Z" fill="#ffffff" stroke="#0f172a" stroke-width="1.4" stroke-linejoin="round" /><path d="M3 2v16l4-3.8 2.6 5.2 2.2-1-2.6-5.2 5-.5L3 2Z" fill="#0f172a" stroke="#ffffff" stroke-width="1.4" stroke-linejoin="round" /></svg>';
+    return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 3 2, copy`;
   }
 
   // src/ui/canvas/erase.ts
@@ -15382,6 +15413,68 @@
       return d ? moveItemBy(it, d.dx, d.dy) : it;
     });
   }
+  function median(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2 === 0 ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle];
+  }
+  function scaleMediaItemsUniform(items, selectedIds, mode) {
+    const targets = items.filter(
+      (item) => selectedIds.has(item.id) && !item.locked && !item.hidden && (item.kind === "image" || item.kind === "video") && Number.isFinite(item.w) && Number.isFinite(item.h) && item.w > 0 && item.h > 0
+    );
+    if (targets.length < 2) return [...items];
+    const measures = targets.map((item) => {
+      if (mode === "width") return item.w;
+      if (mode === "height") return item.h;
+      return item.w * item.h;
+    });
+    const reference = median(measures);
+    const scaled = /* @__PURE__ */ new Map();
+    for (const item of targets) {
+      const factor = mode === "width" ? reference / item.w : mode === "height" ? reference / item.h : Math.sqrt(reference / (item.w * item.h));
+      const w = item.w * factor;
+      const h = item.h * factor;
+      const centerX = item.x + item.w / 2;
+      const centerY = item.y + item.h / 2;
+      scaled.set(item.id, { x: centerX - w / 2, y: centerY - h / 2, w, h });
+    }
+    return items.map((item) => {
+      const dimensions = scaled.get(item.id);
+      if (!dimensions) return item;
+      if ((item.kind === "image" || item.kind === "video") && dimensions.x === item.x && dimensions.y === item.y && dimensions.w === item.w && dimensions.h === item.h) return item;
+      return { ...item, ...dimensions };
+    });
+  }
+  function distributeItems(items, selectedIds, axis) {
+    const targets = items.filter((it) => selectedIds.has(it.id) && !it.locked);
+    if (targets.length < 3) return [...items];
+    const entries = targets.map((item) => ({ item, bounds: getItemBounds(item) })).sort(
+      (a, b) => axis === "horizontal" ? a.bounds.minX - b.bounds.minX : a.bounds.minY - b.bounds.minY
+    );
+    const first = entries[0];
+    const last = entries[entries.length - 1];
+    const span = axis === "horizontal" ? last.bounds.maxX - first.bounds.minX : last.bounds.maxY - first.bounds.minY;
+    const totalSize = entries.reduce(
+      (sum, entry) => sum + (axis === "horizontal" ? entry.bounds.width : entry.bounds.height),
+      0
+    );
+    const gap = (span - totalSize) / (entries.length - 1);
+    const deltaById = /* @__PURE__ */ new Map();
+    let cursor = axis === "horizontal" ? first.bounds.minX : first.bounds.minY;
+    for (const entry of entries) {
+      if (axis === "horizontal") {
+        deltaById.set(entry.item.id, { dx: cursor - entry.bounds.minX, dy: 0 });
+        cursor += entry.bounds.width + gap;
+      } else {
+        deltaById.set(entry.item.id, { dx: 0, dy: cursor - entry.bounds.minY });
+        cursor += entry.bounds.height + gap;
+      }
+    }
+    return items.map((it) => {
+      const d = deltaById.get(it.id);
+      return d ? moveItemBy(it, d.dx, d.dy) : it;
+    });
+  }
   function arrangeItemsAuto(items, selectedIds, style, gap = 24) {
     const targets = items.filter((it) => {
       if (it.locked || it.hidden) return false;
@@ -15582,6 +15675,27 @@
       img.src = src;
     });
   }
+  function computeOriginalResolutionScale(input) {
+    const padding = input.padding ?? 16;
+    const maxDim = input.maxCanvasDim ?? 16384;
+    let desiredScale = 1;
+    for (const item of input.items) {
+      if (item.hidden || item.kind !== "image") continue;
+      const el = input.imageElements.get(item.id);
+      if (!el || !el.complete || el.naturalWidth <= 0 || el.naturalHeight <= 0) continue;
+      const crop = item.crop ?? { x: 0, y: 0, w: 1, h: 1 };
+      const srcW = Math.max(1, crop.w * el.naturalWidth);
+      const srcH = Math.max(1, crop.h * el.naturalHeight);
+      const ratio = Math.max(srcW / Math.max(1, item.w), srcH / Math.max(1, item.h));
+      if (Number.isFinite(ratio) && ratio > desiredScale) {
+        desiredScale = ratio;
+      }
+    }
+    const totalW = Math.max(1, input.bounds.width + padding * 2);
+    const totalH = Math.max(1, input.bounds.height + padding * 2);
+    const safeCap = Math.min(maxDim / totalW, maxDim / totalH);
+    return Math.max(0.1, Math.min(desiredScale, safeCap));
+  }
   async function renderBoardToCanvas(input) {
     const padding = input.padding ?? 32;
     const bounds = input.bounds ?? getCombinedBounds(input.items) ?? {
@@ -15592,17 +15706,23 @@
       width: 640,
       height: 420
     };
-    const scale = input.scale ?? 1;
-    const width = Math.max(64, Math.min(8192, Math.round((bounds.width + padding * 2) * scale)));
-    const height = Math.max(64, Math.min(8192, Math.round((bounds.height + padding * 2) * scale)));
     const resolvedImages = new Map(input.imageElements);
     if (input.resolveImageSrc) {
-      const missingImages = input.items.filter(
-        (it) => !it.hidden && it.kind === "image" && !resolvedImages.get(it.id)?.complete
+      const needImages = input.items.filter(
+        (it) => {
+          if (it.hidden || it.kind !== "image") return false;
+          const cur = resolvedImages.get(it.id);
+          if (!cur || !cur.complete) return true;
+          if (input.scale === "original") {
+            const expectedSrc = input.resolveImageSrc(it);
+            return Boolean(expectedSrc && cur.src !== expectedSrc);
+          }
+          return false;
+        }
       );
-      if (missingImages.length > 0) {
+      if (needImages.length > 0) {
         const loaded = await Promise.all(
-          missingImages.map(async (it) => {
+          needImages.map(async (it) => {
             const src = input.resolveImageSrc(it);
             if (!src) return null;
             const el = await loadOffscreenImage(src);
@@ -15614,6 +15734,16 @@
         }
       }
     }
+    const maxDim = 16384;
+    const scale = input.scale === "original" ? computeOriginalResolutionScale({
+      items: input.items,
+      imageElements: resolvedImages,
+      bounds,
+      padding,
+      maxCanvasDim: maxDim
+    }) : input.scale ?? 1;
+    const width = Math.max(64, Math.min(maxDim, Math.round((bounds.width + padding * 2) * scale)));
+    const height = Math.max(64, Math.min(maxDim, Math.round((bounds.height + padding * 2) * scale)));
     const canvas = document.createElement("canvas");
     canvas.width = width;
     canvas.height = height;
@@ -15936,186 +16066,6 @@
     });
     return canvasToPngBase64(canvas);
   }
-  function escapeXml(value) {
-    return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  }
-  function exportBoardToSvgString(input) {
-    const padding = 32;
-    const bounds = input.bounds ?? getCombinedBounds(input.items) ?? {
-      minX: 0,
-      minY: 0,
-      maxX: 640,
-      maxY: 420,
-      width: 640,
-      height: 420
-    };
-    const w = Math.round(bounds.width + padding * 2);
-    const h = Math.round(bounds.height + padding * 2);
-    const ox = -bounds.minX + padding;
-    const oy = -bounds.minY + padding;
-    const itemsById = new Map(input.items.map((it) => [it.id, it]));
-    const sorted = [...input.items].filter((it) => !it.hidden).sort((a, b) => a.zIndex - b.zIndex);
-    const elements = [];
-    for (const item of sorted) {
-      if (item.kind === "frame") {
-        const titleSize = item.titleFontSize ?? 13;
-        const fw = item.titleFontWeight === "bold" ? "700" : item.titleFontWeight === "normal" ? "400" : "600";
-        const fs = item.titleFontStyle === "italic" ? "italic" : "normal";
-        const td = item.titleTextDecoration === "underline" ? "underline" : "none";
-        const ff = item.titleFontFamily === "serif" ? "Georgia, serif" : item.titleFontFamily === "mono" ? "ui-monospace, monospace" : item.titleFontFamily === "display" ? '"Avenir Next", system-ui, sans-serif' : "system-ui, sans-serif";
-        const pos = item.titlePosition ?? "top-left";
-        const anchor = pos.endsWith("-center") ? "middle" : pos.endsWith("-right") ? "end" : "start";
-        const tx = pos.endsWith("-center") ? item.x + ox + item.w / 2 : pos.endsWith("-right") ? item.x + ox + item.w - 10 : item.x + ox + 10;
-        const ty = pos.startsWith("bottom-") ? item.y + oy + item.h - 10 : item.y + oy + 8 + titleSize;
-        const titleColor = item.titleColor || item.borderColor;
-        const inner = [
-          `<rect x="${item.x + ox}" y="${item.y + oy}" width="${item.w}" height="${item.h}" rx="10" fill="${escapeXml(item.backgroundColor)}" stroke="${escapeXml(item.borderColor)}" stroke-width="2" />`,
-          `<text x="${tx}" y="${ty}" text-anchor="${anchor}" fill="${escapeXml(titleColor)}" font-size="${titleSize}" font-family="${ff}" font-weight="${fw}" font-style="${fs}" text-decoration="${td}">${escapeXml(item.title)}</text>`
-        ];
-        if (item.opacity !== void 0 && item.opacity < 1) {
-          elements.push(`<g opacity="${item.opacity}">`, ...inner, "</g>");
-        } else {
-          elements.push(...inner);
-        }
-      } else if (item.kind === "sticky") {
-        const bg = STICKY_BG[item.colorTheme] ?? "#FEF08A";
-        elements.push(
-          `<rect x="${item.x + ox}" y="${item.y + oy}" width="${item.w}" height="${item.h}" rx="8" fill="${bg}" />`,
-          `<text x="${item.x + ox + 14}" y="${item.y + oy + 28}" fill="#1f2328" font-size="${item.fontSize}" font-family="system-ui, sans-serif">${escapeXml(item.text)}</text>`
-        );
-      } else if (item.kind === "text") {
-        const ff = item.fontFamily === "serif" ? "Georgia, serif" : item.fontFamily === "mono" ? "ui-monospace, monospace" : "system-ui, sans-serif";
-        const fw = item.fontWeight === "bold" ? "700" : item.fontWeight === "semibold" ? "600" : "400";
-        const fs = item.fontStyle === "italic" ? "italic" : "normal";
-        const td = item.textDecoration === "underline" ? "underline" : "none";
-        const anchor = item.align === "center" ? "middle" : item.align === "right" ? "end" : "start";
-        const tx = item.align === "center" ? item.x + ox + item.w / 2 : item.align === "right" ? item.x + ox + item.w - 8 : item.x + ox + 8;
-        if (item.showBackground) {
-          const bgColor = item.backgroundColor || "rgba(255, 255, 255, 0.85)";
-          elements.push(
-            `<rect x="${item.x + ox}" y="${item.y + oy}" width="${item.w}" height="${item.h}" rx="8" fill="${escapeXml(bgColor)}" />`
-          );
-        }
-        const strokeAttr = item.strokeWidth && item.strokeWidth > 0 ? ` stroke="${escapeXml(item.strokeColor || "#000000")}" stroke-width="${item.strokeWidth * 2}" stroke-linejoin="round" paint-order="stroke fill"` : "";
-        elements.push(
-          `<text x="${tx}" y="${item.y + oy + 8 + item.fontSize}" text-anchor="${anchor}" fill="${escapeXml(item.color)}" font-size="${item.fontSize}" font-weight="${fw}" font-style="${fs}" text-decoration="${td}" font-family="${ff}"${strokeAttr}>${escapeXml(item.text)}</text>`
-        );
-      } else if (item.kind === "shape") {
-        const b = getItemBounds(item);
-        const dashAttr = item.lineStyle === "dotted" ? ' stroke-dasharray="2 6"' : item.lineStyle === "dashed-tight" ? ' stroke-dasharray="4 4"' : item.lineStyle === "dashed-wide" ? ' stroke-dasharray="16 12"' : item.lineStyle === "dashed" || item.dashed ? ' stroke-dasharray="9 7"' : "";
-        if (item.shape === "rect") {
-          elements.push(
-            `<rect x="${b.minX + ox}" y="${b.minY + oy}" width="${b.width}" height="${b.height}" fill="${escapeXml(item.fillColor)}" stroke="${escapeXml(item.strokeColor)}" stroke-width="${item.strokeWidth}"${dashAttr} />`
-          );
-        } else if (item.shape === "ellipse") {
-          elements.push(
-            `<ellipse cx="${b.minX + ox + b.width / 2}" cy="${b.minY + oy + b.height / 2}" rx="${b.width / 2}" ry="${b.height / 2}" fill="${escapeXml(item.fillColor)}" stroke="${escapeXml(item.strokeColor)}" stroke-width="${item.strokeWidth}"${dashAttr} />`
-          );
-        } else {
-          const x1 = item.x + ox;
-          const y1 = item.y + oy;
-          const x2 = item.x + item.w + ox;
-          const y2 = item.y + item.h + oy;
-          const cp = item.controlPoint;
-          const startHead = item.startHead ?? (item.shape === "double-arrow" ? "arrow" : "none");
-          const endHead = item.endHead ?? (item.shape === "arrow" || item.shape === "double-arrow" ? "arrow" : "none");
-          if (cp) {
-            elements.push(
-              `<path d="M${x1},${y1} Q${cp.x + ox},${cp.y + oy} ${x2},${y2}" fill="none" stroke="${escapeXml(item.strokeColor)}" stroke-width="${item.strokeWidth}" stroke-linecap="round"${dashAttr} />`
-            );
-          } else {
-            elements.push(
-              `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${escapeXml(item.strokeColor)}" stroke-width="${item.strokeWidth}" stroke-linecap="round"${dashAttr} />`
-            );
-          }
-          const pushHead = (fx, fy, tx, ty, head) => {
-            if (head === "none") return;
-            const angle = Math.atan2(ty - fy, tx - fx);
-            const len = Math.max(10, item.strokeWidth * 3.4);
-            if (head === "arrow") {
-              const lx = tx - len * Math.cos(angle - Math.PI / 6);
-              const ly = ty - len * Math.sin(angle - Math.PI / 6);
-              const rx = tx - len * Math.cos(angle + Math.PI / 6);
-              const ry = ty - len * Math.sin(angle + Math.PI / 6);
-              elements.push(
-                `<path d="M${lx},${ly} L${tx},${ty} L${rx},${ry}" fill="none" stroke="${escapeXml(item.strokeColor)}" stroke-width="${item.strokeWidth}" stroke-linecap="round" stroke-linejoin="round" />`
-              );
-            } else if (head === "dot") {
-              const r = Math.max(4, item.strokeWidth * 1.45);
-              elements.push(
-                `<circle cx="${tx}" cy="${ty}" r="${r}" fill="${escapeXml(item.strokeColor)}" />`
-              );
-            } else if (head === "diamond") {
-              const r = Math.max(6, item.strokeWidth * 2.1);
-              const bx = tx - r * Math.cos(angle);
-              const by = ty - r * Math.sin(angle);
-              const tip = `${tx},${ty}`;
-              const top = `${bx - r * 0.52 * Math.sin(angle)},${by + r * 0.52 * Math.cos(angle)}`;
-              const tail = `${bx - r * Math.cos(angle)},${by - r * Math.sin(angle)}`;
-              const bot = `${bx + r * 0.52 * Math.sin(angle)},${by - r * 0.52 * Math.cos(angle)}`;
-              elements.push(
-                `<polygon points="${tip} ${top} ${tail} ${bot}" fill="${escapeXml(item.strokeColor)}" />`
-              );
-            }
-          };
-          pushHead(cp ? cp.x + ox : x2, cp ? cp.y + oy : y2, x1, y1, startHead);
-          pushHead(cp ? cp.x + ox : x1, cp ? cp.y + oy : y1, x2, y2, endHead);
-        }
-      } else if (item.kind === "connector") {
-        const p1 = resolveAnchorPoint(item.from, itemsById);
-        const p2 = resolveAnchorPoint(item.to, itemsById);
-        const cp = item.controlPoint;
-        const dashAttr = item.lineStyle === "dotted" ? ' stroke-dasharray="2 6"' : item.lineStyle === "dashed-tight" ? ' stroke-dasharray="4 4"' : item.lineStyle === "dashed-wide" ? ' stroke-dasharray="16 12"' : item.lineStyle === "dashed" ? ' stroke-dasharray="9 7"' : "";
-        if (cp) {
-          elements.push(
-            `<path d="M${p1.x + ox},${p1.y + oy} Q${cp.x + ox},${cp.y + oy} ${p2.x + ox},${p2.y + oy}" fill="none" stroke="${escapeXml(item.strokeColor)}" stroke-width="${item.strokeWidth}" stroke-linecap="round"${dashAttr} />`
-          );
-        } else {
-          elements.push(
-            `<line x1="${p1.x + ox}" y1="${p1.y + oy}" x2="${p2.x + ox}" y2="${p2.y + oy}" stroke="${escapeXml(item.strokeColor)}" stroke-width="${item.strokeWidth}" stroke-linecap="round"${dashAttr} />`
-          );
-        }
-      } else if (item.kind === "swatch") {
-        elements.push(
-          `<rect x="${item.x + ox}" y="${item.y + oy}" width="${item.w}" height="${item.h}" rx="9" fill="#252830" />`
-        );
-        const count = Math.max(1, item.colors.length);
-        const pad = 5;
-        const gap = 4;
-        const swW = Math.max(4, (item.w - pad * 2 - (count - 1) * gap) / count);
-        const swH = Math.max(6, item.h - pad * 2);
-        item.colors.forEach((hex, idx) => {
-          elements.push(
-            `<rect x="${item.x + ox + pad + idx * (swW + gap)}" y="${item.y + oy + pad}" width="${swW}" height="${swH}" rx="4" fill="${escapeXml(hex)}" />`
-          );
-        });
-      } else if (item.kind === "audio") {
-        elements.push(
-          `<rect x="${item.x + ox}" y="${item.y + oy}" width="${item.w}" height="${item.h}" rx="10" fill="#252830" stroke="#555c6b" stroke-width="1" />`
-        );
-      } else if (item.kind === "stroke" && item.points.length >= 2) {
-        const d = item.points.map(([px, py], idx) => `${idx === 0 ? "M" : "L"}${px + ox},${py + oy}`).join(" ");
-        elements.push(
-          `<path d="${d}" fill="none" stroke="${escapeXml(item.color)}" stroke-width="${item.strokeWidth}" stroke-opacity="${item.opacity}" stroke-linecap="round" stroke-linejoin="round" />`
-        );
-      } else if (item.kind === "pin") {
-        elements.push(
-          `<circle cx="${item.x + ox}" cy="${item.y + oy}" r="13" fill="${escapeXml(item.color)}" />`,
-          `<text x="${item.x + ox}" y="${item.y + oy + 4}" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="700" font-family="system-ui, sans-serif">${item.number}</text>`
-        );
-      } else if (item.kind === "image" || item.kind === "video") {
-        elements.push(
-          `<rect x="${item.x + ox}" y="${item.y + oy}" width="${item.w}" height="${item.h}" fill="#2b303a" stroke="#555c6b" stroke-width="1" />`
-        );
-      }
-    }
-    return [
-      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
-      `<rect width="${w}" height="${h}" fill="${escapeXml(input.backgroundColor ?? "#1b1d22")}" />`,
-      ...elements,
-      "</svg>"
-    ].join("\n");
-  }
 
   // src/ui/canvas/history.ts
   var MAX_HISTORY_ENTRIES = 80;
@@ -16154,6 +16104,140 @@
       present: next,
       future: stack.future.slice(1)
     };
+  }
+
+  // src/ui/canvas/batch-embedded-save.ts
+  function isEmbeddedMediaBoardItem(item) {
+    return (item.kind === "image" || item.kind === "video" || item.kind === "audio") && item.source.kind === "embedded";
+  }
+  async function saveEmbeddedMediaSequentially(selectedItems, targetFolderId, saveOne, onProgress) {
+    const selectedEmbedded = selectedItems.filter(isEmbeddedMediaBoardItem);
+    const eligible = selectedEmbedded.filter((item) => !item.locked);
+    const result = {
+      total: eligible.length,
+      savedIds: [],
+      failures: [],
+      skippedLockedCount: selectedEmbedded.length - eligible.length
+    };
+    let processed = 0;
+    for (const item of eligible) {
+      try {
+        await saveOne(item, targetFolderId);
+        result.savedIds.push(item.id);
+        processed += 1;
+        onProgress?.({ processed, total: result.total, itemId: item.id, status: "saved" });
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        result.failures.push({
+          itemId: item.id,
+          fileName: item.source.fileName,
+          reason
+        });
+        processed += 1;
+        onProgress?.({ processed, total: result.total, itemId: item.id, status: "failed" });
+      }
+    }
+    return result;
+  }
+
+  // src/ui/canvas/frame-collapse.ts
+  function frameIndex(items) {
+    return new Map(
+      items.filter((item) => item.kind === "frame").map((frame) => [frame.id, frame])
+    );
+  }
+  function hasAncestorFrame(item, targetFrameId, frames) {
+    let frameId = item.frameId ?? null;
+    const visited = /* @__PURE__ */ new Set();
+    while (frameId && !visited.has(frameId)) {
+      if (frameId === targetFrameId) return true;
+      visited.add(frameId);
+      frameId = frames.get(frameId)?.frameId ?? null;
+    }
+    return false;
+  }
+  function hasCollapsedAncestor(item, collapsedFrameIds, frames) {
+    let frameId = item.frameId ?? null;
+    const visited = /* @__PURE__ */ new Set();
+    while (frameId && !visited.has(frameId)) {
+      if (collapsedFrameIds.has(frameId)) return true;
+      visited.add(frameId);
+      frameId = frames.get(frameId)?.frameId ?? null;
+    }
+    return false;
+  }
+  function toggleCollapsedFrame(collapsedFrameIds, frameId) {
+    const next = new Set(collapsedFrameIds);
+    if (next.has(frameId)) next.delete(frameId);
+    else next.add(frameId);
+    return next;
+  }
+  function isBoardItemVisible(item, collapsedFrameIds, items) {
+    if (item.hidden) return false;
+    return !hasCollapsedAncestor(item, collapsedFrameIds, frameIndex(items));
+  }
+  function getVisibleBoardItems(items, collapsedFrameIds) {
+    const frames = frameIndex(items);
+    return items.filter((item) => !item.hidden && !hasCollapsedAncestor(item, collapsedFrameIds, frames));
+  }
+  function getFrameMemberIds(items, frameId) {
+    const frames = frameIndex(items);
+    return items.filter((item) => item.id !== frameId && hasAncestorFrame(item, frameId, frames)).map((item) => item.id);
+  }
+  function getFrameMemberCount(items, frameId) {
+    return getFrameMemberIds(items, frameId).length;
+  }
+  function getFrameDisplayHeight(frame, collapsed, titleBarHeight = 40) {
+    if (!collapsed) return frame.h;
+    return Math.min(frame.h, Math.max(1, titleBarHeight));
+  }
+
+  // src/ui/canvas/layer-order.ts
+  function moveSelectedOneLayer(items, selectedIds, direction) {
+    const ranked = items.map((item, originalIndex) => ({ item, originalIndex })).sort((left, right) => {
+      const leftZ = Number.isFinite(left.item.zIndex) ? left.item.zIndex : 0;
+      const rightZ = Number.isFinite(right.item.zIndex) ? right.item.zIndex : 0;
+      return leftZ - rightZ || left.originalIndex - right.originalIndex;
+    });
+    const visibleOrder = ranked.filter(({ item }) => item.hidden !== true).map(({ item }) => item);
+    const movableIds = new Set(
+      visibleOrder.filter((item) => selectedIds.has(item.id) && item.locked !== true).map((item) => item.id)
+    );
+    if (movableIds.size === 0) return [...items];
+    const nextVisibleOrder = [...visibleOrder];
+    if (direction === "up") {
+      for (let index = nextVisibleOrder.length - 2; index >= 0; index -= 1) {
+        const current = nextVisibleOrder[index];
+        const next = nextVisibleOrder[index + 1];
+        if (movableIds.has(current.id) && !movableIds.has(next.id)) {
+          nextVisibleOrder[index] = next;
+          nextVisibleOrder[index + 1] = current;
+        }
+      }
+    } else {
+      for (let index = 1; index < nextVisibleOrder.length; index += 1) {
+        const current = nextVisibleOrder[index];
+        const previous = nextVisibleOrder[index - 1];
+        if (movableIds.has(current.id) && !movableIds.has(previous.id)) {
+          nextVisibleOrder[index] = previous;
+          nextVisibleOrder[index - 1] = current;
+        }
+      }
+    }
+    const hasOrderChanged = nextVisibleOrder.some((item, index) => item.id !== visibleOrder[index]?.id);
+    if (!hasOrderChanged) return [...items];
+    let visibleIndex = 0;
+    const nextFullOrder = ranked.map(({ item }) => {
+      if (item.hidden === true) return item;
+      const next = nextVisibleOrder[visibleIndex];
+      visibleIndex += 1;
+      return next;
+    });
+    const nextZById = new Map(nextFullOrder.map((item, index) => [item.id, index + 1]));
+    return items.map((item) => {
+      const nextZ2 = nextZById.get(item.id);
+      return nextZ2 === void 0 || nextZ2 === item.zIndex ? item : { ...item, zIndex: nextZ2 };
+    });
   }
 
   // src/ui/canvas/modifiers.ts
@@ -16435,7 +16519,13 @@
       expandSidebar: "\u5C55\u5F00/\u6536\u8D77\u8F6F\u4EF6\u4FA7\u8FB9\u680F",
       toggleHostSidebars: "\u5C55\u5F00/\u6536\u8D77\u8F6F\u4EF6\u4FA7\u8FB9\u680F",
       toggleLibraryDrawer: "\u7D20\u6750\u5E93",
-      exportBoard: "\u5BFC\u51FA\u56FE\u7247",
+      exportBoard: "\u6E32\u67D3\u56FE\u7247",
+      renderImageSelected: "\u6E32\u67D3\u9009\u4E2D\u56FE\u7247\u5E76\u590D\u5236\u5230\u526A\u8D34\u677F",
+      renderImageBoard: "\u6E32\u67D3\u6574\u5F20\u753B\u677F\u4E3A\u56FE\u7247\u5E76\u590D\u5236\u5230\u526A\u8D34\u677F",
+      renderCopiedToast: "\u5DF2\u5C06\u539F\u5206\u8FA8\u7387\u56FE\u7247\u590D\u5236\u5230\u526A\u8D34\u677F",
+      renderEmptyToast: "\u753B\u677F\u6682\u65E0\u53EF\u6E32\u67D3\u7684\u5185\u5BB9",
+      renderFailedToast: "\u6E32\u67D3\u56FE\u7247\u5931\u8D25",
+      boardSettings: "\u753B\u677F\u8BBE\u7F6E",
       emptyCanvasTitle: "\u753B\u677F\u8FD8\u662F\u7A7A\u7684",
       emptyCanvasHint: "\u6309 \u2318/Ctrl+V \u7C98\u8D34\u5DF2\u590D\u5236\u7684 Serpent \u8D44\u4EA7\uFF08\u81EA\u52A8\u5173\u8054\uFF09\uFF0C\u6216\u62D6\u5165\u6587\u4EF6\u3001\u4F7F\u7528\u5DE6\u4FA7\u5DE5\u5177\u680F\u81EA\u7531\u7ED8\u5236\u4E0E\u6279\u6CE8",
       openLibraryQuick: "\u4ECE\u7D20\u6750\u5E93\u6DFB\u52A0",
@@ -16458,6 +16548,42 @@
       sendBackward: "\u4E0B\u79FB\u4E00\u5C42",
       bringToFront: "\u7F6E\u4E8E\u9876\u5C42",
       sendToBack: "\u7F6E\u4E8E\u5E95\u5C42",
+      layerUpOne: "\u4E0A\u79FB\u4E00\u5C42",
+      layerDownOne: "\u4E0B\u79FB\u4E00\u5C42",
+      uniformWidth: "\u7EDF\u4E00\u5BBD\u5EA6",
+      uniformHeight: "\u7EDF\u4E00\u9AD8\u5EA6",
+      uniformArea: "\u7EDF\u4E00\u5927\u5C0F\uFF08\u9762\u79EF\uFF09",
+      copyAction: "\u62F7\u8D1D",
+      duplicateAction: "\u521B\u5EFA\u526F\u672C",
+      cutAction: "\u526A\u5207",
+      renderSelection: "\u6E32\u67D3\u56FE\u7247",
+      renderFrame: "\u6E32\u67D3\u6B64\u533A\u57DF\u4E3A\u56FE\u7247",
+      undoNow: "\u64A4\u9500",
+      undoDeleteMessage: "\u5DF2\u5220\u9664 {count} \u9879\uFF08\u542B {outside} \u9879\u5728\u89C6\u91CE\u5916\uFF09",
+      undoArrangeMessage: "\u5DF2\u6392\u7248 {count} \u9879",
+      boardItemCount: "{count} \u9879",
+      pauseAllMedia: "\u6682\u505C\u5168\u90E8\u52A8\u56FE\u4E0E\u89C6\u9891",
+      resumeAllMedia: "\u6062\u590D\u5168\u90E8\u52A8\u56FE\u4E0E\u89C6\u9891",
+      boardFind: "\u67E5\u627E\u753B\u677F\u5185\u5BB9",
+      boardFindPlaceholder: "\u641C\u7D22\u533A\u57DF\u3001\u6587\u672C\u3001\u4FBF\u7B7E\u3001\u8D44\u4EA7\u540D\u79F0\u6216\u6807\u7B7E\u2026",
+      boardSections: "\u533A\u57DF\u76EE\u5F55",
+      boardResults: "\u5339\u914D\u9879",
+      boardNoSections: "\u5F53\u524D\u753B\u677F\u6CA1\u6709\u533A\u57DF",
+      boardNoResults: "\u6CA1\u6709\u5339\u914D\u5185\u5BB9",
+      boardFindHint: "\u8F93\u5165\u5173\u952E\u8BCD\u67E5\u627E\u753B\u677F\u5185\u5BB9",
+      frameMemberCount: "{count} \u9879",
+      collapseFrame: "\u6298\u53E0\u533A\u57DF",
+      expandFrame: "\u5C55\u5F00\u533A\u57DF",
+      importSkip: "\u6709 {count} \u4E2A\u6587\u4EF6\u672A\u5BFC\u5165",
+      importSkipReason: "{fileName}\uFF1A{reason}",
+      importReasonLimit: "\u8D85\u8FC7\u5355\u6B21 500 \u4E2A\u6587\u4EF6\u4E0A\u9650",
+      importReasonUnsupported: "\u4E0D\u652F\u6301\u7684\u5A92\u4F53\u683C\u5F0F",
+      importReasonNotFile: "\u6765\u6E90\u4E0D\u662F\u666E\u901A\u6587\u4EF6",
+      importReasonEmpty: "\u6587\u4EF6\u4E3A\u7A7A",
+      importReasonUnreadable: "\u6587\u4EF6\u65E0\u6CD5\u8BFB\u53D6",
+      importReasonTooLarge: "\u5355\u4E2A\u6587\u4EF6\u8D85\u8FC7 20 MiB \u5185\u5D4C\u5B89\u5168\u4E0A\u9650",
+      importReasonAggregate: "\u8FD9\u6B21\u5F85\u4FDD\u5B58\u5185\u5D4C\u5A92\u4F53\u5DF2\u8FBE\u5230 20 MiB \u5B89\u5168\u603B\u91CF",
+      savePayloadTooLarge: "\u753B\u677F\u4FDD\u5B58\u6570\u636E\u8D85\u8FC7 Host JSON \u901A\u9053\u5B89\u5168\u4E0A\u9650\u3002\u8BF7\u6539\u7528\u7D20\u6750\u5E93\u94FE\u63A5\u6216\u51CF\u5C11\u5F85\u4FDD\u5B58\u5185\u5BB9\u3002",
       lockToggle: "\u9501\u5B9A/\u89E3\u9501",
       deleteSelected: "\u5220\u9664\u9009\u4E2D (Backspace)",
       extractPalette: "\u63D0\u53D6\u8272\u5361",
@@ -16512,9 +16638,20 @@
       embeddedBadge: "\u5185\u5D4C",
       embeddedTooltip: "\u8BE5\u5A92\u4F53\u4EC5\u5185\u5D4C\u4FDD\u5B58\u5728\u5F53\u524D .serpboard \u753B\u677F\u4E2D\uFF0C\u5C1A\u672A\u4F5C\u4E3A\u72EC\u7ACB\u8D44\u4EA7\u5BFC\u5165 Serpent \u8D44\u6E90\u5E93\u3002\u70B9\u51FB\u6309\u94AE\u53EF\u4E00\u952E\u5165\u5E93\u3002",
       saveToLibrary: "\u4FDD\u5B58\u5230\u8D44\u6E90\u5E93",
+      batchSaveToLibrary: "\u6279\u91CF\u4FDD\u5B58\u5230\u8D44\u6E90\u5E93\uFF08{count} \u9879\uFF09",
+      batchSaveProgress: "\u6B63\u5728\u4FDD\u5B58 {done}/{total} \u9879",
+      batchSaveComplete: "\u5DF2\u4FDD\u5B58 {count} \u9879\u5230\u8D44\u6E90\u5E93",
+      batchSavePartial: "\u5DF2\u4FDD\u5B58 {saved} \u9879\uFF0C{failed} \u9879\u672A\u80FD\u4FDD\u5B58",
       savingToLibrary: "\u5165\u5E93\u4E2D\u2026",
       savedToLibrary: "\u5DF2\u4FDD\u5B58\u5230\u8D44\u6E90\u5E93\u5E76\u8F6C\u4E3A\u94FE\u63A5",
       missingBadge: "\u8D44\u6E90\u5DF2\u5931\u8054\u6216\u79FB\u81F3\u56DE\u6536\u7AD9",
+      missingCount: "{count} \u9879\u5931\u8054",
+      missingFromTrash: "\u6B64\u8D44\u4EA7\u5DF2\u79FB\u5165\u56DE\u6536\u7AD9",
+      missingFromDisk: "\u78C1\u76D8\u6E90\u6587\u4EF6\u5DF2\u4E22\u5931\u6216\u79FB\u52A8",
+      restoreFromTrash: "\u4ECE\u56DE\u6536\u7AD9\u6062\u590D",
+      relinkLibraryAsset: "\u91CD\u65B0\u5173\u8054\u5E93\u5185\u8D44\u4EA7",
+      replaceLocalFile: "\u66FF\u6362\u672C\u5730\u6587\u4EF6",
+      repairAsset: "\u4FEE\u590D\u7D20\u6750",
       revealInLibrary: "\u5B9A\u4F4D",
       openInViewer: "\u67E5\u770B",
       freezeFrame: "\u8BBE\u4E3A\u5B9A\u683C\u5C01\u9762",
@@ -16635,7 +16772,13 @@
       expandSidebar: "Toggle App Sidebars",
       toggleHostSidebars: "Toggle App Sidebars",
       toggleLibraryDrawer: "Library",
-      exportBoard: "Export Image",
+      exportBoard: "Render Image",
+      renderImageSelected: "Render selected items to clipboard",
+      renderImageBoard: "Render board image to clipboard",
+      renderCopiedToast: "Rendered image copied to clipboard",
+      renderEmptyToast: "Nothing on the board to render",
+      renderFailedToast: "Failed to render image",
+      boardSettings: "Board Settings",
       emptyCanvasTitle: "Empty Board",
       emptyCanvasHint: "Press \u2318/Ctrl+V to link copied Serpent assets, drop external files, or pick any tool on the left",
       openLibraryQuick: "Add from Library",
@@ -16658,6 +16801,42 @@
       sendBackward: "Send Backward",
       bringToFront: "Bring to Front",
       sendToBack: "Send to Back",
+      layerUpOne: "Move Up One Layer",
+      layerDownOne: "Move Down One Layer",
+      uniformWidth: "Match Width",
+      uniformHeight: "Match Height",
+      uniformArea: "Match Area",
+      copyAction: "Copy",
+      duplicateAction: "Duplicate",
+      cutAction: "Cut",
+      renderSelection: "Render Image",
+      renderFrame: "Render This Region as Image",
+      undoNow: "Undo",
+      undoDeleteMessage: "Deleted {count} items ({outside} outside the viewport)",
+      undoArrangeMessage: "Arranged {count} items",
+      boardItemCount: "{count} items",
+      pauseAllMedia: "Pause all GIFs and videos",
+      resumeAllMedia: "Resume all GIFs and videos",
+      boardFind: "Find on Board",
+      boardFindPlaceholder: "Search regions, text, notes, asset names, or tags\u2026",
+      boardSections: "Regions",
+      boardResults: "Matches",
+      boardNoSections: "No regions on this board",
+      boardNoResults: "No matches found",
+      boardFindHint: "Type to search this board",
+      frameMemberCount: "{count} items",
+      collapseFrame: "Collapse Region",
+      expandFrame: "Expand Region",
+      importSkip: "Skipped {count} files",
+      importSkipReason: "{fileName}: {reason}",
+      importReasonLimit: "The 500-file limit for one import was reached",
+      importReasonUnsupported: "Unsupported media format",
+      importReasonNotFile: "The source is not a regular file",
+      importReasonEmpty: "The file is empty",
+      importReasonUnreadable: "The file could not be read",
+      importReasonTooLarge: "The file exceeds the 20 MiB embedded safety limit",
+      importReasonAggregate: "This board already has 20 MiB of pending embedded media",
+      savePayloadTooLarge: "The board exceeds the safe Host JSON payload size. Use library links or reduce the pending content.",
       lockToggle: "Lock / Unlock",
       deleteSelected: "Delete Selected (Backspace)",
       extractPalette: "Extract Palette",
@@ -16712,9 +16891,20 @@
       embeddedBadge: "Embedded",
       embeddedTooltip: "Stored inside this .serpboard file only (not yet imported into Serpent). Click to import into your library.",
       saveToLibrary: "Save to Library",
+      batchSaveToLibrary: "Save {count} Embedded Items to Library",
+      batchSaveProgress: "Saving {done}/{total} items",
+      batchSaveComplete: "Saved {count} items to the library",
+      batchSavePartial: "Saved {saved} items; {failed} could not be saved",
       savingToLibrary: "Importing\u2026",
       savedToLibrary: "Imported to library and linked",
       missingBadge: "Asset missing or in Trash",
+      missingCount: "{count} missing items",
+      missingFromTrash: "This asset is in Trash",
+      missingFromDisk: "The source file is missing or has moved",
+      restoreFromTrash: "Restore from Trash",
+      relinkLibraryAsset: "Relink library asset",
+      replaceLocalFile: "Replace local file",
+      repairAsset: "Repair asset",
       revealInLibrary: "Locate",
       openInViewer: "View",
       freezeFrame: "Set Poster Frame",
@@ -16819,8 +17009,63 @@
     return text;
   }
 
-  // src/ui/components/AnnotationNodes.tsx
+  // src/ui/canvas/hit-testing.ts
+  function isPointerInSmallItemCenter(rect, clientX, clientY) {
+    if (rect.width >= 48 && rect.height >= 48) return false;
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    const guardX = Math.min(12, Math.max(6, rect.width * 0.3));
+    const guardY = Math.min(12, Math.max(6, rect.height * 0.3));
+    return Math.abs(clientX - centerX) <= guardX && Math.abs(clientY - centerY) <= guardY;
+  }
+  function shouldPrioritizeItemDragFromHandle(handle, clientX, clientY) {
+    const item = handle.closest("[data-node-id]");
+    if (!item) return false;
+    return isPointerInSmallItemCenter(item.getBoundingClientRect(), clientX, clientY);
+  }
+
+  // src/ui/components/FrameCollapseButton.tsx
   var import_jsx_runtime = __toESM(require_jsx_runtime());
+  function FrameCollapseButton({
+    collapsed,
+    memberCount,
+    labels,
+    onToggle,
+    className
+  }) {
+    const label = collapsed ? labels.expand : labels.collapse;
+    return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      "button",
+      {
+        "aria-expanded": !collapsed,
+        "aria-label": label,
+        className: `sb-icon-btn sb-frame-collapse-toggle${className ? ` ${className}` : ""}`,
+        "data-hover-tip": label,
+        onMouseDown: (event) => event.stopPropagation(),
+        onClick: (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          onToggle();
+        },
+        type: "button",
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { "aria-hidden": "true", className: "sb-frame-collapse-toggle-glyph", children: collapsed ? "\u25B8" : "\u25BE" }),
+          collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            "span",
+            {
+              "aria-label": labels.memberCount(memberCount),
+              className: "sb-frame-collapse-count",
+              "data-hover-tip": labels.memberCount(memberCount),
+              children: memberCount
+            }
+          )
+        ]
+      }
+    );
+  }
+
+  // src/ui/components/AnnotationNodes.tsx
+  var import_jsx_runtime2 = __toESM(require_jsx_runtime());
   function resolveFontFamilyCss(family) {
     switch (family) {
       case "serif":
@@ -16884,7 +17129,7 @@
       });
       return () => window.cancelAnimationFrame(raf);
     }, []);
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
       "textarea",
       {
         autoFocus: true,
@@ -16946,7 +17191,7 @@
       });
       return () => window.cancelAnimationFrame(raf);
     }, []);
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
       "input",
       {
         autoFocus: true,
@@ -16972,6 +17217,7 @@
   }
   function AnnotationNodes({
     items,
+    allItems = items,
     selectedIds,
     editingId,
     onChangeEditingId,
@@ -16979,29 +17225,33 @@
     onPointerDownNode,
     onUpdateItem,
     onStartResize,
-    onCopyColor
+    onCopyColor,
+    collapsedFrameIds = /* @__PURE__ */ new Set(),
+    onToggleFrameCollapse
   }) {
-    return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: items.map((item) => {
+    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_jsx_runtime2.Fragment, { children: items.map((item) => {
       if (item.hidden) return null;
       const selected = selectedIds.has(item.id);
       const isEditing = editingId === item.id;
       if (item.kind === "frame") {
+        const collapsed = collapsedFrameIds.has(item.id);
         const isDefaultTint = !item.backgroundColor || item.backgroundColor === "rgba(59, 130, 246, 0.06)";
         const titlePos = item.titlePosition ?? "top-left";
         const isBottom = titlePos.startsWith("bottom-");
         const horiz = titlePos.endsWith("-center") ? "center" : titlePos.endsWith("-right") ? "right" : "left";
         const alignSelf = horiz === "center" ? "center" : horiz === "right" ? "flex-end" : "flex-start";
-        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
           "div",
           {
-            className: `sb-node sb-frame-node${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}`,
+            className: `sb-node sb-frame-node${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}${collapsed ? " is-collapsed" : ""}`,
             "data-node-id": item.id,
             onMouseDown: (e) => onPointerDownNode(e, item),
             style: {
               left: item.x,
               top: item.y,
               width: item.w,
-              height: item.h,
+              height: getFrameDisplayHeight(item, collapsed),
+              overflow: collapsed ? "hidden" : void 0,
               zIndex: item.zIndex,
               opacity: item.opacity ?? 1,
               justifyContent: isBottom ? "flex-end" : "flex-start",
@@ -17009,7 +17259,7 @@
               borderColor: item.borderColor
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
                 "div",
                 {
                   className: "sb-frame-header",
@@ -17028,27 +17278,43 @@
                     alignSelf,
                     textAlign: horiz
                   },
-                  children: isEditing ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                    AutoCommitInput,
-                    {
-                      className: "sb-inline-input",
-                      defaultValue: item.title,
-                      onCancel: () => onChangeEditingId(null),
-                      onCommit: (val) => {
-                        onUpdateItem(item.id, { title: val.trim() || item.title }, true);
-                        onChangeEditingId(null);
-                      },
-                      onMouseDown: (e) => e.stopPropagation()
-                    }
-                  ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: item.title })
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "sb-frame-title", children: isEditing ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                      AutoCommitInput,
+                      {
+                        className: "sb-inline-input",
+                        defaultValue: item.title,
+                        onCancel: () => onChangeEditingId(null),
+                        onCommit: (val) => {
+                          onUpdateItem(item.id, { title: val.trim() || item.title }, true);
+                          onChangeEditingId(null);
+                        },
+                        onMouseDown: (e) => e.stopPropagation()
+                      }
+                    ) : item.title }),
+                    /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+                      FrameCollapseButton,
+                      {
+                        collapsed,
+                        labels: {
+                          collapse: translate(locale, "collapseFrame"),
+                          expand: translate(locale, "expandFrame"),
+                          memberCount: (count) => translate(locale, "frameMemberCount", { count })
+                        },
+                        memberCount: getFrameMemberCount(allItems, item.id),
+                        onToggle: () => onToggleFrameCollapse?.(item.id)
+                      }
+                    )
+                  ]
                 }
               ),
-              selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              selected && !item.locked && !collapsed && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_jsx_runtime2.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 "div",
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
                     if (e.button !== 0) return;
+                    if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -17062,7 +17328,7 @@
         );
       }
       if (item.kind === "sticky") {
-        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
           "div",
           {
             className: `sb-node sb-sticky-node is-${item.colorTheme}${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}`,
@@ -17089,7 +17355,7 @@
               fontSize: item.fontSize
             },
             children: [
-              isEditing ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              isEditing ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 AutoGrowTextarea,
                 {
                   className: "sb-sticky-textarea",
@@ -17108,13 +17374,14 @@
                     }
                   }
                 }
-              ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "sb-sticky-text", children: item.text || translate(locale, "stickyDefaultText") }),
-              selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              ) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "sb-sticky-text", children: item.text || translate(locale, "stickyDefaultText") }),
+              selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_jsx_runtime2.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 "div",
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
                     if (e.button !== 0) return;
+                    if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -17145,7 +17412,7 @@
           textAlign: item.align,
           ...textStrokeStyle
         };
-        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
           "div",
           {
             className: `sb-node sb-text-node${item.showBackground ? " has-bg" : ""}${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}${isEditing ? " is-editing" : ""}`,
@@ -17173,7 +17440,7 @@
               ...textStyle
             },
             children: [
-              isEditing ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              isEditing ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 AutoGrowTextarea,
                 {
                   cancelOnEmptyEnter: true,
@@ -17189,13 +17456,14 @@
                   onResizeHeight: () => void 0,
                   style: textStyle
                 }
-              ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "sb-text-content", style: textStyle, children: item.text || translate(locale, "textDefaultText") }),
-              selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              ) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "sb-text-content", style: textStyle, children: item.text || translate(locale, "textDefaultText") }),
+              selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_jsx_runtime2.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 "div",
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
                     if (e.button !== 0) return;
+                    if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -17209,7 +17477,7 @@
         );
       }
       if (item.kind === "swatch") {
-        return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
           "div",
           {
             className: `sb-node sb-swatch-node${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}`,
@@ -17223,7 +17491,7 @@
               zIndex: item.zIndex
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "sb-swatch-chips", children: item.colors.map((hex, idx) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "sb-swatch-chips", children: item.colors.map((hex, idx) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 "button",
                 {
                   "aria-label": hex,
@@ -17239,12 +17507,13 @@
                 },
                 `${hex}-${idx}`
               )) }),
-              selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+              selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_jsx_runtime2.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
                 "div",
                 {
                   className: `sb-resize-handle is-${handle}`,
                   onMouseDown: (e) => {
                     if (e.button !== 0) return;
+                    if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                     e.preventDefault();
                     e.stopPropagation();
                     onStartResize(e, item, handle);
@@ -17257,7 +17526,7 @@
           item.id
         );
       }
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(
         "div",
         {
           className: `sb-node sb-pin-node${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}`,
@@ -17280,8 +17549,8 @@
             zIndex: item.zIndex
           },
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "sb-pin-circle", style: { background: item.color }, children: item.number }),
-            (item.note || selected || isEditing) && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "sb-pin-popover", onMouseDown: (e) => e.stopPropagation(), children: isEditing ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "sb-pin-circle", style: { background: item.color }, children: item.number }),
+            (item.note || selected || isEditing) && /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "sb-pin-popover", onMouseDown: (e) => e.stopPropagation(), children: isEditing ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
               AutoCommitInput,
               {
                 className: "sb-inline-input",
@@ -17293,7 +17562,7 @@
                 },
                 placeholder: translate(locale, "pinNotePlaceholder")
               }
-            ) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { onDoubleClick: () => {
+            ) : /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { onDoubleClick: () => {
               if (!item.locked) onChangeEditingId(item.id);
             }, children: item.note || translate(locale, "doubleClickEditHint") }) })
           ]
@@ -17307,366 +17576,370 @@
   var import_react2 = __toESM(require_react());
 
   // src/ui/components/Icons.tsx
-  var import_jsx_runtime2 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime3 = __toESM(require_jsx_runtime());
   var PATHS = {
     // Unified Lucide 24x24 geometry matching Serpent src/renderer/Icons.tsx
-    select: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M5 3l14 8.2-6.2 1.8L9.6 19 5 3Z" }),
-    hand: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L6 15" })
+    select: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M5 3l14 8.2-6.2 1.8L9.6 19 5 3Z" }),
+    hand: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L6 15" })
     ] }),
-    pen: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m15 5 4 4" })
+    pen: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m15 5 4 4" })
     ] }),
-    highlighter: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m9 11-6 6v3h9l3-3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" })
+    highlighter: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m9 11-6 6v3h9l3-3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" })
     ] }),
-    eraser: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M22 21H7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m5 11 9 9" })
+    eraser: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M22 21H7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m5 11 9 9" })
     ] }),
-    line: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M5 19 19 5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 5h7v7" })
+    line: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M5 19 19 5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 5h7v7" })
     ] }),
-    rect: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "4", y: "5", width: "16", height: "14", rx: "2" }),
-    ellipse: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "12", r: "8" }),
-    text: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("polyline", { points: "4 7 4 4 20 4 20 7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "9", y1: "20", x2: "15", y2: "20" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "12", y1: "4", x2: "12", y2: "20" })
+    rect: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "4", y: "5", width: "16", height: "14", rx: "2" }),
+    ellipse: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "12", r: "8" }),
+    text: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("polyline", { points: "4 7 4 4 20 4 20 7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "9", y1: "20", x2: "15", y2: "20" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "12", y1: "4", x2: "12", y2: "20" })
     ] }),
-    sticky: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9l7-7V5a2 2 0 0 0-2-2Z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M14 21v-5a2 2 0 0 1 2-2h5" })
+    sticky: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M16 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h9l7-7V5a2 2 0 0 0-2-2Z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M14 21v-5a2 2 0 0 1 2-2h5" })
     ] }),
-    pin: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 22s7-5.8 7-11.5a7 7 0 1 0-14 0C5 16.2 12 22 12 22Z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "10.5", r: "2.3" })
+    pin: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 22s7-5.8 7-11.5a7 7 0 1 0-14 0C5 16.2 12 22 12 22Z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "10.5", r: "2.3" })
     ] }),
-    frame: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "22", y1: "6", x2: "2", y2: "6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "22", y1: "18", x2: "2", y2: "18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "6", y1: "2", x2: "6", y2: "22" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "18", y1: "2", x2: "18", y2: "22" })
+    frame: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "22", y1: "6", x2: "2", y2: "6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "22", y1: "18", x2: "2", y2: "18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "6", y1: "2", x2: "6", y2: "22" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "18", y1: "2", x2: "18", y2: "22" })
     ] }),
-    "panel-left-close": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M9 3v18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m16 15-3-3 3-3" })
+    "panel-left-close": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M9 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m16 15-3-3 3-3" })
     ] }),
-    "panel-right-close": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M15 3v18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m8 9 3 3-3 3" })
+    "panel-right-close": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M15 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m8 9 3 3-3 3" })
     ] }),
-    bold: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8" }),
-    italic: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "19", y1: "4", x2: "10", y2: "4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "14", y1: "20", x2: "5", y2: "20" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "15", y1: "4", x2: "9", y2: "20" })
+    bold: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M6 12h9a4 4 0 0 1 0 8H7a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h7a4 4 0 0 1 0 8" }),
+    italic: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "19", y1: "4", x2: "10", y2: "4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "14", y1: "20", x2: "5", y2: "20" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "15", y1: "4", x2: "9", y2: "20" })
     ] }),
-    underline: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M6 4v6a6 6 0 0 0 12 0V4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "4", y1: "20", x2: "20", y2: "20" })
+    underline: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M6 4v6a6 6 0 0 0 12 0V4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "4", y1: "20", x2: "20", y2: "20" })
     ] }),
-    "text-stroke": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 4h16v4.5h-5.75V20h-4.5V8.5H4V4Z" }),
-    "text-left": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "21", y1: "6", x2: "3", y2: "6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "15", y1: "12", x2: "3", y2: "12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "17", y1: "18", x2: "3", y2: "18" })
+    "text-stroke": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 4h16v4.5h-5.75V20h-4.5V8.5H4V4Z" }),
+    "text-left": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "21", y1: "6", x2: "3", y2: "6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "15", y1: "12", x2: "3", y2: "12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "17", y1: "18", x2: "3", y2: "18" })
     ] }),
-    "text-center": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "21", y1: "6", x2: "3", y2: "6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "17", y1: "12", x2: "7", y2: "12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "19", y1: "18", x2: "5", y2: "18" })
+    "text-center": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "21", y1: "6", x2: "3", y2: "6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "17", y1: "12", x2: "7", y2: "12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "19", y1: "18", x2: "5", y2: "18" })
     ] }),
-    "text-right": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "21", y1: "6", x2: "3", y2: "6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "21", y1: "12", x2: "9", y2: "12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "21", y1: "18", x2: "7", y2: "18" })
+    "text-right": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "21", y1: "6", x2: "3", y2: "6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "21", y1: "12", x2: "9", y2: "12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "21", y1: "18", x2: "7", y2: "18" })
     ] }),
-    sidebar: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M9 3v18" })
+    sidebar: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M9 3v18" })
     ] }),
-    library: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "3", y: "3", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "14", y: "3", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "14", y: "14", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "3", y: "14", rx: "1" })
+    library: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "3", y: "3", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "14", y: "3", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "14", y: "14", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "3", y: "14", rx: "1" })
     ] }),
-    export: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("polyline", { points: "17 8 12 3 7 8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "12", y1: "3", x2: "12", y2: "15" })
+    export: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("polyline", { points: "17 8 12 3 7 8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "12", y1: "3", x2: "12", y2: "15" })
     ] }),
     // Verbatim Lucide save & undo from Serpent src/renderer/Icons.tsx
-    save: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M7 3v4a1 1 0 0 0 1 1h7" })
+    save: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M7 3v4a1 1 0 0 0 1 1h7" })
     ] }),
-    undo: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M9 7 4 12l5 5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 12h9a7 7 0 0 1 7 7" })
+    undo: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M9 7 4 12l5 5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 12h9a7 7 0 0 1 7 7" })
     ] }),
-    redo: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m15 7 5 5-5 5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M20 12h-9a7 7 0 0 0-7 7" })
+    redo: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m15 7 5 5-5 5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M20 12h-9a7 7 0 0 0-7 7" })
     ] }),
-    search: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "10.5", cy: "10.5", r: "6.5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m16 16 4 4" })
+    search: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "10.5", cy: "10.5", r: "6.5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m16 16 4 4" })
     ] }),
-    command: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z" }),
-    grip: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "9", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "15", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "9", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "15", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "9", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "15", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" })
+    command: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z" }),
+    grip: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "9", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "15", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "9", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "15", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "9", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "15", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" })
     ] }),
-    magnet: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m6 15-4-4 6.75-6.77a7.79 7.79 0 0 1 11 11L13 22l-4-4 6.39-6.36a2.14 2.14 0 0 0-3-3L6 15" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m5 8 4 4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m12 15 4 4" })
+    magnet: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m6 15-4-4 6.75-6.77a7.79 7.79 0 0 1 11 11L13 22l-4-4 6.39-6.36a2.14 2.14 0 0 0-3-3L6 15" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m5 8 4 4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m12 15 4 4" })
     ] }),
-    "grid-dots": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "6", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "18", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "6", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "18", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "6", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "18", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" })
+    "grid-dots": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "6", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "18", cy: "6", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "6", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "18", cy: "12", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "6", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "18", cy: "18", r: "1.2", fill: "currentColor", stroke: "none" })
     ] }),
-    "grid-lines": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M3 9h18M3 15h18M9 3v18M15 3v18" })
+    "grid-lines": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M3 9h18M3 15h18M9 3v18M15 3v18" })
     ] }),
-    "grid-none": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_jsx_runtime2.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }) }),
-    minimap: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "5", x: "12", y: "13", rx: "1" })
+    "grid-none": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_jsx_runtime3.Fragment, { children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }) }),
+    minimap: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "5", x: "12", y: "13", rx: "1" })
     ] }),
-    plus: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 5v14M5 12h14" }),
-    close: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M18 6 6 18M6 6l12 12" }),
-    "flip-h": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m3 7 5 5-5 5V7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m21 7-5 5 5 5V7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 20v2M12 14v2M12 8v2M12 2v2" })
+    plus: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 5v14M5 12h14" }),
+    close: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M18 6 6 18M6 6l12 12" }),
+    "flip-h": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m3 7 5 5-5 5V7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m21 7-5 5 5 5V7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 20v2M12 14v2M12 8v2M12 2v2" })
     ] }),
-    "flip-v": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m17 3-5 5-5-5h10" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m17 21-5-5-5 5h10" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 12H2M10 12H8M16 12h-2M22 12h-2" })
+    "flip-v": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m17 3-5 5-5-5h10" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m17 21-5-5-5 5h10" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 12H2M10 12H8M16 12h-2M22 12h-2" })
     ] }),
-    crop: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M6 2v14a2 2 0 0 0 2 2h14" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M18 22V8a2 2 0 0 0-2-2H2" })
+    crop: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M6 2v14a2 2 0 0 0 2 2h14" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M18 22V8a2 2 0 0 0-2-2H2" })
     ] }),
-    "reset-ratio": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "16", height: "12", x: "4", y: "6", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M8 10h2v4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M14 14h2" })
+    "reset-ratio": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "16", height: "12", x: "4", y: "6", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M8 10h2v4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M14 14h2" })
     ] }),
-    palette: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "13.5", cy: "6.5", r: ".5", fill: "currentColor" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "17.5", cy: "10.5", r: ".5", fill: "currentColor" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "8.5", cy: "7.5", r: ".5", fill: "currentColor" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "6.5", cy: "12.5", r: ".5", fill: "currentColor" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2Z" })
+    palette: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "13.5", cy: "6.5", r: ".5", fill: "currentColor" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "17.5", cy: "10.5", r: ".5", fill: "currentColor" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "8.5", cy: "7.5", r: ".5", fill: "currentColor" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "6.5", cy: "12.5", r: ".5", fill: "currentColor" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2Z" })
     ] }),
-    "grid-arrange": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "3", y: "3", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "14", y: "3", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "3", y: "14", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "7", x: "14", y: "14", rx: "1" })
+    "grid-arrange": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "3", y: "3", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "14", y: "3", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "3", y: "14", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "7", x: "14", y: "14", rx: "1" })
     ] }),
-    masonry: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "9", x: "3", y: "3", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "5", x: "14", y: "3", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "9", x: "14", y: "12", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "7", height: "5", x: "3", y: "16", rx: "1" })
+    masonry: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "9", x: "3", y: "3", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "5", x: "14", y: "3", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "9", x: "14", y: "12", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "7", height: "5", x: "3", y: "16", rx: "1" })
     ] }),
-    "align-left": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 3v18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "8", y: "6", width: "11", height: "4", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "8", y: "14", width: "7", height: "4", rx: "1" })
+    "align-left": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "8", y: "6", width: "11", height: "4", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "8", y: "14", width: "7", height: "4", rx: "1" })
     ] }),
-    "align-center": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 3v18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "6", y: "6", width: "12", height: "4", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "8", y: "14", width: "8", height: "4", rx: "1" })
+    "align-center": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "6", y: "6", width: "12", height: "4", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "8", y: "14", width: "8", height: "4", rx: "1" })
     ] }),
-    "align-right": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M20 3v18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "5", y: "6", width: "11", height: "4", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "9", y: "14", width: "7", height: "4", rx: "1" })
+    "align-right": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M20 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "5", y: "6", width: "11", height: "4", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "9", y: "14", width: "7", height: "4", rx: "1" })
     ] }),
-    "align-top": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M3 4h18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "6", y: "8", width: "4", height: "11", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "14", y: "8", width: "4", height: "7", rx: "1" })
+    "align-top": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M3 4h18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "6", y: "8", width: "4", height: "11", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "14", y: "8", width: "4", height: "7", rx: "1" })
     ] }),
-    "align-middle": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M3 12h18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "6", y: "6", width: "4", height: "12", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "14", y: "8", width: "4", height: "8", rx: "1" })
+    "align-middle": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M3 12h18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "6", y: "6", width: "4", height: "12", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "14", y: "8", width: "4", height: "8", rx: "1" })
     ] }),
-    "align-bottom": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M3 20h18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "6", y: "5", width: "4", height: "11", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "14", y: "9", width: "4", height: "7", rx: "1" })
+    "align-bottom": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M3 20h18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "6", y: "5", width: "4", height: "11", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "14", y: "9", width: "4", height: "7", rx: "1" })
     ] }),
-    "dist-h": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 4v16M20 4v16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "9", y: "6", width: "6", height: "12", rx: "1" })
+    "dist-h": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 4v16M20 4v16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "9", y: "6", width: "6", height: "12", rx: "1" })
     ] }),
-    "dist-v": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 4h16M4 20h16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "6", y: "9", width: "12", height: "6", rx: "1" })
+    "dist-v": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 4h16M4 20h16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "6", y: "9", width: "12", height: "6", rx: "1" })
     ] }),
-    "bring-front": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "8", y: "8", width: "12", height: "12", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 16V6a2 2 0 0 1 2-2h10" })
+    "bring-front": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "8", y: "8", width: "12", height: "12", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 16V6a2 2 0 0 1 2-2h10" })
     ] }),
-    "send-back": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "4", y: "4", width: "12", height: "12", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M20 8v10a2 2 0 0 1-2 2H8" })
+    "send-back": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "4", y: "4", width: "12", height: "12", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M20 8v10a2 2 0 0 1-2 2H8" })
     ] }),
-    lock: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "14", height: "10", x: "5", y: "11", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M8 11V7a4 4 0 0 1 8 0v4" })
+    lock: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "14", height: "10", x: "5", y: "11", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M8 11V7a4 4 0 0 1 8 0v4" })
     ] }),
-    unlock: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "14", height: "10", x: "5", y: "11", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M8 11V7a4 4 0 0 1 7.6-1.7" })
+    unlock: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "14", height: "10", x: "5", y: "11", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M8 11V7a4 4 0 0 1 7.6-1.7" })
     ] }),
-    trash: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M3 6h18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" })
+    trash: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M3 6h18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" })
     ] }),
-    "head-none": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "4", y1: "12", x2: "20", y2: "12" }),
-    "head-arrow": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "4", y1: "12", x2: "19", y2: "12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("polyline", { points: "14 7 19 12 14 17" })
+    "head-none": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "4", y1: "12", x2: "20", y2: "12" }),
+    "head-arrow": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "4", y1: "12", x2: "19", y2: "12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("polyline", { points: "14 7 19 12 14 17" })
     ] }),
-    "head-dot": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "4", y1: "12", x2: "15", y2: "12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "17.5", cy: "12", r: "2.5", fill: "currentColor" })
+    "head-dot": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "4", y1: "12", x2: "15", y2: "12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "17.5", cy: "12", r: "2.5", fill: "currentColor" })
     ] }),
-    "head-diamond": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "4", y1: "12", x2: "14", y2: "12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("polygon", { points: "17.5,8.5 21,12 17.5,15.5 14,12", fill: "currentColor", stroke: "none" })
+    "head-diamond": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "4", y1: "12", x2: "14", y2: "12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("polygon", { points: "17.5,8.5 21,12 17.5,15.5 14,12", fill: "currentColor", stroke: "none" })
     ] }),
-    "line-solid": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12" }),
-    "line-dashed-tight": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "3 2.5" }),
-    "line-dashed": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "5 4" }),
-    "line-dashed-wide": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "7 6" }),
-    "line-dotted": /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "1.5 3.5", strokeLinecap: "round" }),
-    "line-curve": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 17C8 6 16 6 20 17" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "8.8", r: "2", fill: "currentColor", stroke: "none" })
+    "line-solid": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12" }),
+    "line-dashed-tight": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "3 2.5" }),
+    "line-dashed": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "5 4" }),
+    "line-dashed-wide": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "7 6" }),
+    "line-dotted": /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "3", y1: "12", x2: "21", y2: "12", strokeDasharray: "1.5 3.5", strokeLinecap: "round" }),
+    "line-curve": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 17C8 6 16 6 20 17" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "8.8", r: "2", fill: "currentColor", stroke: "none" })
     ] }),
-    "image-fallback": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "9", cy: "9", r: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" })
+    "image-fallback": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "9", cy: "9", r: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" })
     ] }),
-    minus: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "5", y1: "12", x2: "19", y2: "12" }),
-    eye: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "12", r: "3" })
+    minus: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "5", y1: "12", x2: "19", y2: "12" }),
+    eye: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "12", r: "3" })
     ] }),
-    "eye-off": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M14.084 14.158a3 3 0 0 1-4.242-4.242" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m2 2 20 20" })
+    "eye-off": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M14.084 14.158a3 3 0 0 1-4.242-4.242" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m2 2 20 20" })
     ] }),
-    info: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 16v-4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 8h.01" })
+    info: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "12", r: "9" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 16v-4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 8h.01" })
     ] }),
-    "font-size": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 20 8.5 6 13 20" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M5.7 15.5h5.6" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M16 11h5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M18.5 8.5v5" })
+    "font-size": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 20 8.5 6 13 20" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M5.7 15.5h5.6" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M16 11h5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M18.5 8.5v5" })
     ] }),
-    "stroke-width": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 6h16", strokeWidth: 1.2 }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 12h16", strokeWidth: 2.2 }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 18h16", strokeWidth: 3.4 })
+    "stroke-width": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 6h16", strokeWidth: 1.2 }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 12h16", strokeWidth: 2.2 }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 18h16", strokeWidth: 3.4 })
     ] }),
-    opacity: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M4 12h16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M12 4v16" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m6 14 4 4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m14 6 4 4" })
+    opacity: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "4", y: "4", width: "16", height: "16", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M4 12h16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12 4v16" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m6 14 4 4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m14 6 4 4" })
     ] }),
-    "fill-color": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m5 2 5 5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M2 13h15" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z" })
+    "fill-color": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m19 11-8-8-8.6 8.6a2 2 0 0 0 0 2.8l5.2 5.2c.8.8 2 .8 2.8 0L19 11Z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m5 2 5 5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M2 13h15" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M22 20a2 2 0 1 1-4 0c0-1.6 1.7-2.4 2-4 .3 1.6 2 2.4 2 4Z" })
     ] }),
-    "bg-color": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "3", y: "3", width: "18", height: "18", rx: "3" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M7 17 17 7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M7 11l4-4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M13 17l4-4" })
+    "bg-color": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "3", y: "3", width: "18", height: "18", rx: "3" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M7 17 17 7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M7 11l4-4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M13 17l4-4" })
     ] }),
-    play: /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("polygon", { points: "6 4 20 12 6 20 6 4" }),
-    pause: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "6", y: "4", width: "4", height: "16", rx: "1" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { x: "14", y: "4", width: "4", height: "16", rx: "1" })
+    play: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("polygon", { points: "6 4 20 12 6 20 6 4" }),
+    pause: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "6", y: "4", width: "4", height: "16", rx: "1" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { x: "14", y: "4", width: "4", height: "16", rx: "1" })
     ] }),
-    volume: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M15.5 8.5a5 5 0 0 1 0 7" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M19 5a10 10 0 0 1 0 14" })
+    volume: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M15.5 8.5a5 5 0 0 1 0 7" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M19 5a10 10 0 0 1 0 14" })
     ] }),
-    "volume-mute": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "22", y1: "9", x2: "16", y2: "15" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("line", { x1: "16", y1: "9", x2: "22", y2: "15" })
+    "volume-mute": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("polygon", { points: "11 5 6 9 2 9 2 15 6 15 11 19 11 5" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "22", y1: "9", x2: "16", y2: "15" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("line", { x1: "16", y1: "9", x2: "22", y2: "15" })
     ] }),
-    repeat: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m17 2 4 4-4 4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M3 11v-1a4 4 0 0 1 4-4h14" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "m7 22-4-4 4-4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M21 13v1a4 4 0 0 1-4 4H3" })
+    repeat: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m17 2 4 4-4 4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M3 11v-1a4 4 0 0 1 4-4h14" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "m7 22-4-4 4-4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M21 13v1a4 4 0 0 1-4 4H3" })
     ] }),
-    audio: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M2 10v4" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M6 6v12" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M10 3v18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M14 8v8" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M18 5v14" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M22 10v4" })
+    audio: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M2 10v4" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M6 6v12" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M10 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M14 8v8" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M18 5v14" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M22 10v4" })
     ] }),
-    file: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M14 2v4a2 2 0 0 0 2 2h4" })
+    file: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M14 2v4a2 2 0 0 0 2 2h4" })
     ] }),
-    "side-panels": /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_jsx_runtime2.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M8 3v18" }),
-      /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("path", { d: "M16 3v18" })
+    "side-panels": /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M8 3v18" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M16 3v18" })
+    ] }),
+    settings: /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(import_jsx_runtime3.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("path", { d: "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" }),
+      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("circle", { cx: "12", cy: "12", r: "3" })
     ] })
   };
   function SbIcon({
@@ -17674,7 +17947,7 @@
     size = 15,
     className
   }) {
-    return /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
       "svg",
       {
         "aria-hidden": "true",
@@ -17693,7 +17966,7 @@
   }
 
   // src/ui/components/AssetMetaBar.tsx
-  var import_jsx_runtime3 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime4 = __toESM(require_jsx_runtime());
   function AssetMetaBar({
     asset,
     mediaItem,
@@ -17786,16 +18059,16 @@
       }
     };
     if (collapsed) {
-      return /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
         "button",
         {
           "aria-label": translate(locale, "metaPanelTitle"),
           className: "sb-icon-btn sb-meta-collapsed-btn",
+          "data-hover-tip": translate(locale, "metaPanelTitle"),
           onClick: () => setCollapsed(false),
           onMouseDown: (e) => e.stopPropagation(),
-          title: translate(locale, "metaPanelTitle"),
           type: "button",
-          children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(SbIcon, { name: "info", size: 15 })
+          children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SbIcon, { name: "info", size: 15 })
         }
       );
     }
@@ -17808,9 +18081,9 @@
       targetPlayable && (targetPlayable.kind === "video" || isPlayableGif)
     );
     const autoPlayChecked = targetPlayable?.kind === "video" ? targetPlayable.autoPlay === true : targetPlayable?.kind === "image" ? targetPlayable.autoPlay !== false : false;
-    const renderAutoPlayRow = () => supportsAutoPlay && targetPlayable && onToggleAutoPlay ? /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("label", { className: "sb-meta-row sb-meta-autoplay-row", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "sb-meta-label", children: translate(locale, "autoPlay") }),
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+    const renderAutoPlayRow = () => supportsAutoPlay && targetPlayable && onToggleAutoPlay ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("label", { className: "sb-meta-row sb-meta-autoplay-row", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-meta-label", children: translate(locale, "autoPlay") }),
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
         "input",
         {
           checked: autoPlayChecked,
@@ -17821,44 +18094,44 @@
       )
     ] }) : null;
     if (!asset && embeddedItem && embeddedItem.source.kind === "embedded") {
-      return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-bar", onMouseDown: (e) => e.stopPropagation(), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "sb-meta-title", title: embeddedItem.source.fileName, children: embeddedItem.source.fileName }),
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-header-right", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "sb-meta-embedded-pill", children: translate(locale, "embeddedBadge") }),
-            "naturalWidth" in embeddedItem && embeddedItem.naturalWidth && embeddedItem.naturalHeight && /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "sb-meta-dim", children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-bar", onMouseDown: (e) => e.stopPropagation(), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-meta-title", title: embeddedItem.source.fileName, children: embeddedItem.source.fileName }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-header-right", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-meta-embedded-pill", children: translate(locale, "embeddedBadge") }),
+            "naturalWidth" in embeddedItem && embeddedItem.naturalWidth && embeddedItem.naturalHeight && /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { className: "sb-meta-dim", children: [
               embeddedItem.naturalWidth,
               "\xD7",
               embeddedItem.naturalHeight
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
               "button",
               {
                 "aria-label": translate(locale, "collapseLabel"),
                 className: "sb-icon-btn sb-icon-btn--sm",
+                "data-hover-tip": translate(locale, "collapseLabel"),
                 onClick: () => setCollapsed(true),
-                title: translate(locale, "collapseLabel"),
                 type: "button",
-                children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(SbIcon, { name: "minus", size: 12 })
+                children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SbIcon, { name: "minus", size: 12 })
               }
             )
           ] })
         ] }),
-        palette.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "sb-meta-palette", title: translate(locale, "dominantColorsLabel"), children: palette.slice(0, 7).map((hex, idx) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+        palette.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "sb-meta-palette", "data-hover-tip": translate(locale, "dominantColorsLabel"), children: palette.slice(0, 7).map((hex, idx) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           "button",
           {
             "aria-label": hex,
             className: "sb-meta-palette-seg",
+            "data-hover-tip": hex,
             onClick: () => onCopyColor?.(hex),
             style: { backgroundColor: hex },
-            title: hex,
             type: "button"
           },
           `${hex}-${idx}`
         )) }),
         renderAutoPlayRow(),
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-embed-save", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-embed-save", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(
             "select",
             {
               "aria-label": translate(locale, "saveFolderLabel"),
@@ -17867,12 +18140,12 @@
               onChange: (e) => setSelectedFolderId(e.target.value),
               value: selectedFolderId,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("option", { value: "", children: translate(locale, "rootFolder") }),
-                folders.map((folder) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("option", { value: folder.folderId, children: folder.relativePath || folder.name }, folder.folderId))
+                /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("option", { value: "", children: translate(locale, "rootFolder") }),
+                folders.map((folder) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("option", { value: folder.folderId, children: folder.relativePath || folder.name }, folder.folderId))
               ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
             "button",
             {
               className: "sb-primary-btn sb-meta-save-btn",
@@ -17886,51 +18159,53 @@
       ] });
     }
     if (!asset) return null;
-    return /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-bar", onMouseDown: (e) => e.stopPropagation(), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-header", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "sb-meta-title", title: asset.relativeFilePath, children: asset.displayName }),
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-header-right", children: [
-          asset.width && asset.height && /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "sb-meta-dim", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-bar", onMouseDown: (e) => e.stopPropagation(), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-header", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-meta-title", title: asset.relativeFilePath, children: asset.displayName }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-header-right", children: [
+          asset.width && asset.height && /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { className: "sb-meta-dim", children: [
             asset.width,
             "\xD7",
             asset.height
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
             "button",
             {
               "aria-label": translate(locale, "collapseLabel"),
               className: "sb-icon-btn sb-icon-btn--sm",
+              "data-hover-tip": translate(locale, "collapseLabel"),
               onClick: () => setCollapsed(true),
-              title: translate(locale, "collapseLabel"),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(SbIcon, { name: "minus", size: 12 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SbIcon, { name: "minus", size: 12 })
             }
           )
         ] })
       ] }),
-      palette.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "sb-meta-palette", title: translate(locale, "dominantColorsLabel"), children: palette.slice(0, 7).map((hex, idx) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+      palette.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "sb-meta-palette", "data-hover-tip": translate(locale, "dominantColorsLabel"), children: palette.slice(0, 7).map((hex, idx) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
         "button",
         {
           "aria-label": hex,
           className: "sb-meta-palette-seg",
+          "data-hover-tip": hex,
           onClick: () => onCopyColor?.(hex),
           style: { backgroundColor: hex },
-          title: hex,
           type: "button"
         },
         `${hex}-${idx}`
       )) }),
-      meta?.description && /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "sb-meta-note", title: meta.description, children: meta.description }),
-      (meta?.author || meta?.sourceUrl) && /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-subrow", children: [
-        meta.author && /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: meta.author }),
-        meta.sourceUrl && /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "sb-meta-url", title: meta.sourceUrl, children: meta.sourceUrl })
+      meta?.description && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "sb-meta-note", title: meta.description, children: meta.description }),
+      (meta?.author || meta?.sourceUrl) && /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-subrow", children: [
+        meta.author && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: meta.author }),
+        meta.sourceUrl && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-meta-url", title: meta.sourceUrl, children: meta.sourceUrl })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { className: "sb-meta-label", children: translate(locale, "ratingLabel") }),
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "sb-stars", children: [1, 2, 3, 4, 5].map((star) => /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-meta-label", children: translate(locale, "ratingLabel") }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "sb-stars", children: [1, 2, 3, 4, 5].map((star) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           "button",
           {
+            "aria-label": `${translate(locale, "ratingLabel")} ${star}/5`,
             className: `sb-star-btn${(meta?.rating ?? asset.rating) >= star ? " is-filled" : ""}`,
+            "data-hover-tip": `${translate(locale, "ratingLabel")} ${star}/5`,
             onClick: () => void setRating(star),
             type: "button",
             children: "\u2605"
@@ -17938,12 +18213,21 @@
           star
         )) })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-row sb-meta-tags-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("div", { className: "sb-tag-chips", children: (meta?.tags ?? []).map((tag) => /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("span", { className: "sb-tag-chip", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("span", { children: tag.name }),
-          /* @__PURE__ */ (0, import_jsx_runtime3.jsx)("button", { "aria-label": "Remove tag", onClick: () => void removeTag(tag.tagId), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(SbIcon, { name: "close", size: 11 }) })
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-row sb-meta-tags-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "sb-tag-chips", children: (meta?.tags ?? []).map((tag) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { className: "sb-tag-chip", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: tag.name }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+            "button",
+            {
+              "aria-label": translate(locale, "deleteLabel"),
+              "data-hover-tip": translate(locale, "deleteLabel"),
+              onClick: () => void removeTag(tag.tagId),
+              type: "button",
+              children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SbIcon, { name: "close", size: 11 })
+            }
+          )
         ] }, tag.tagId)) }),
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           "input",
           {
             className: "sb-tag-input",
@@ -17960,8 +18244,8 @@
         )
       ] }),
       renderAutoPlayRow(),
-      /* @__PURE__ */ (0, import_jsx_runtime3.jsxs)("div", { className: "sb-meta-actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-meta-actions", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           "button",
           {
             className: "sb-mini-btn",
@@ -17970,7 +18254,7 @@
             children: translate(locale, "revealInLibrary")
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           "button",
           {
             className: "sb-mini-btn",
@@ -17985,7 +18269,7 @@
 
   // src/ui/components/AudioNode.tsx
   var import_react3 = __toESM(require_react());
-  var import_jsx_runtime4 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime5 = __toESM(require_jsx_runtime());
   var WAVE_BAR_COUNT = 56;
   var PLAYBACK_RATES = [0.5, 1, 1.25, 1.5, 2];
   var decodedPeaksCache = /* @__PURE__ */ new Map();
@@ -18143,7 +18427,7 @@
     const safeY = Number.isFinite(item.y) ? item.y : 0;
     const safeW = Number.isFinite(item.w) ? Math.max(200, item.w) : 360;
     const safeH = Number.isFinite(item.h) ? Math.max(56, item.h) : 78;
-    return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
       "div",
       {
         className: `sb-node sb-audio-node${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}`,
@@ -18163,7 +18447,7 @@
           transform: item.rotation ? `rotate(${item.rotation}deg)` : void 0
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
             "audio",
             {
               crossOrigin: "anonymous",
@@ -18188,7 +18472,7 @@
               src: src || void 0
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
             "button",
             {
               "aria-label": translate(locale, playing ? "pauseMedia" : "playMedia"),
@@ -18200,19 +18484,19 @@
               onDoubleClick: (e) => e.stopPropagation(),
               onMouseDown: (e) => e.stopPropagation(),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SbIcon, { name: playing ? "pause" : "play", size: 14 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(SbIcon, { name: playing ? "pause" : "play", size: 14 })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-audio-body", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-audio-meta-row", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-audio-title", title: fileName, children: fileName }),
-              /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { className: "sb-audio-time", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-audio-body", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-audio-meta-row", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "sb-audio-title", title: fileName, children: fileName }),
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("span", { className: "sb-audio-time", children: [
                 formatAudioTime(currentTime),
                 " / ",
                 formatAudioTime(duration)
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-audio-actions", onMouseDown: (e) => e.stopPropagation(), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(
+              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-audio-actions", onMouseDown: (e) => e.stopPropagation(), children: [
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
                   "button",
                   {
                     "aria-label": translate(locale, "playbackSpeed"),
@@ -18230,7 +18514,7 @@
                     ]
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
                   "button",
                   {
                     "aria-label": translate(locale, "muteToggle"),
@@ -18238,10 +18522,10 @@
                     onClick: () => onUpdateItem(item.id, { muted: !item.muted }, true),
                     title: translate(locale, "muteToggle"),
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SbIcon, { name: item.muted ? "volume-mute" : "volume", size: 12 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(SbIcon, { name: item.muted ? "volume-mute" : "volume", size: 12 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
                   "button",
                   {
                     "aria-label": translate(locale, "loopToggle"),
@@ -18249,12 +18533,12 @@
                     onClick: () => onUpdateItem(item.id, { loop: !item.loop }, true),
                     title: translate(locale, "loopToggle"),
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SbIcon, { name: "repeat", size: 12 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(SbIcon, { name: "repeat", size: 12 })
                   }
                 )
               ] })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
               "div",
               {
                 className: "sb-audio-wave",
@@ -18264,7 +18548,7 @@
                 children: peaks.map((amp, idx) => {
                   const barPos = (idx + 0.5) / peaks.length;
                   const active = barPos <= progress;
-                  return /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
                     "span",
                     {
                       className: `sb-audio-bar${active ? " is-played" : ""}`,
@@ -18276,25 +18560,26 @@
               }
             )
           ] }),
-          isEmbedded && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+          isEmbedded && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
             "div",
             {
               className: "sb-embedded-chip",
               "aria-label": translate(locale, "embeddedBadge"),
               title: translate(locale, "embeddedBadge"),
-              children: /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "sb-embedded-label", children: translate(locale, "embeddedBadge") })
+              children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "sb-embedded-label", children: translate(locale, "embeddedBadge") })
             }
           ),
-          isMissing && /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "sb-missing-badge", title: translate(locale, "missingBadge"), children: [
+          isMissing && /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-missing-badge", title: translate(locale, "missingBadge"), children: [
             "! ",
             translate(locale, "missingBadge")
           ] }),
-          selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(import_jsx_runtime4.Fragment, { children: ["nw", "ne", "sw", "se", "w", "e"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+          selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(import_jsx_runtime5.Fragment, { children: ["nw", "ne", "sw", "se", "w", "e"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
             "div",
             {
               className: `sb-resize-handle is-${handle}`,
               onMouseDown: (e) => {
                 if (e.button !== 0) return;
+                if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onStartResize(e, item, handle);
@@ -18310,18 +18595,18 @@
   // src/ui/components/BoardSidebarHub.tsx
   var import_react4 = __toESM(require_react());
   var import_react_dom = __toESM(require_react_dom());
-  var import_jsx_runtime5 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime6 = __toESM(require_jsx_runtime());
   function BoardThumbnail({ board }) {
     const [imgFailed, setImgFailed] = (0, import_react4.useState)(false);
     if (imgFailed) {
-      return /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { className: "sb-board-thumb sb-board-thumb-fallback", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("svg", { width: "20", height: "16", viewBox: "0 0 20 16", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("rect", { x: "1.5", y: "1.5", width: "17", height: "13", rx: "2" }),
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("rect", { x: "4", y: "4", width: "5", height: "4", rx: "0.8" }),
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("rect", { x: "10.5", y: "4.5", width: "5.5", height: "7", rx: "0.8" }),
-        /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("line", { x1: "4", y1: "10.5", x2: "8.5", y2: "10.5" })
+      return /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-board-thumb sb-board-thumb-fallback", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("svg", { width: "20", height: "16", viewBox: "0 0 20 16", fill: "none", stroke: "currentColor", strokeWidth: "1.4", strokeLinecap: "round", strokeLinejoin: "round", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("rect", { x: "1.5", y: "1.5", width: "17", height: "13", rx: "2" }),
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("rect", { x: "4", y: "4", width: "5", height: "4", rx: "0.8" }),
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("rect", { x: "10.5", y: "4.5", width: "5.5", height: "7", rx: "0.8" }),
+        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("line", { x1: "4", y1: "10.5", x2: "8.5", y2: "10.5" })
       ] }) });
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
       "img",
       {
         alt: board.displayName,
@@ -18389,14 +18674,14 @@
         setCreating(false);
       }
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
       "aside",
       {
         className: "sb-boards-sidebar",
         onMouseDown: (e) => e.stopPropagation(),
         style: { width: sidebarWidth },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
             "div",
             {
               "aria-hidden": "true",
@@ -18404,13 +18689,13 @@
               onMouseDown: handleStartResizeWidth
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-drawer-header", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-drawer-title", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("strong", { children: translate(locale, "boardsList") }),
-              boards.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "sb-drawer-count", children: boards.length })
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-drawer-header", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-drawer-title", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("strong", { children: translate(locale, "boardsList") }),
+              boards.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "sb-drawer-count", children: boards.length })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-sidebar-header-actions", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-sidebar-header-actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
                 "button",
                 {
                   className: "sb-primary-btn sb-primary-btn--sm",
@@ -18421,27 +18706,27 @@
                   },
                   type: "button",
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(SbIcon, { name: "plus", size: 12 }),
-                    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: translate(locale, "newBoard") })
+                    /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(SbIcon, { name: "plus", size: 12 }),
+                    /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { children: translate(locale, "newBoard") })
                   ]
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "collapseLabel"),
                   className: "sb-icon-btn sb-icon-btn--sm sb-icon-btn--ghost",
+                  "data-hover-tip": translate(locale, "collapseLabel"),
                   onClick: onClose,
-                  title: translate(locale, "collapseLabel"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(SbIcon, { name: "panel-left-close", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(SbIcon, { name: "panel-left-close", size: 14 })
                 }
               )
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-drawer-search", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "sb-drawer-search-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(SbIcon, { name: "search", size: 13 }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-drawer-search", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "sb-drawer-search-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(SbIcon, { name: "search", size: 13 }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
               "input",
               {
                 onChange: (e) => setQuery(e.target.value),
@@ -18451,39 +18736,39 @@
                 value: query
               }
             ),
-            query && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+            query && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
               "button",
               {
                 "aria-label": translate(locale, "cancel"),
                 className: "sb-drawer-search-clear",
                 onClick: () => setQuery(""),
                 type: "button",
-                children: /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(SbIcon, { name: "close", size: 11 })
+                children: /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(SbIcon, { name: "close", size: 11 })
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { className: "sb-board-list", children: boards.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-sidebar-empty", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { children: translate(locale, "noBoards") }),
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("small", { children: translate(locale, "noBoardsHint") })
-          ] }) : filteredBoards.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { className: "sb-drawer-empty", children: translate(locale, "libraryEmpty") }) : filteredBoards.map((board) => {
+          /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-board-list", children: boards.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-sidebar-empty", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { children: translate(locale, "noBoards") }),
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("small", { children: translate(locale, "noBoardsHint") })
+          ] }) : filteredBoards.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-drawer-empty", children: translate(locale, "libraryEmpty") }) : filteredBoards.map((board) => {
             const folderLabel = board.managedFolderId ? folderNameById.get(board.managedFolderId) ?? "" : translate(locale, "rootFolder");
-            return /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
               "button",
               {
                 className: `sb-board-row${board.assetId === activeBoardId ? " is-active" : ""}`,
                 onClick: () => onSelectBoard(board),
                 type: "button",
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
                     BoardThumbnail,
                     {
                       board
                     },
                     `${board.assetId}:${board.currentRevisionId}`
                   ),
-                  /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-board-meta", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "sb-board-name", children: board.displayName }),
-                    /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "sb-board-folder", children: folderLabel })
+                  /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-board-meta", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "sb-board-name", children: board.displayName }),
+                    /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "sb-board-folder", children: folderLabel })
                   ] })
                 ]
               },
@@ -18491,13 +18776,13 @@
             );
           }) }),
           createOpen && (0, import_react_dom.createPortal)(
-            /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("div", { className: "sb-modal-backdrop", onClick: () => {
+            /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-modal-backdrop", onClick: () => {
               if (!creating) setCreateOpen(false);
-            }, children: /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-modal", onClick: (e) => e.stopPropagation(), children: [
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("h3", { children: translate(locale, "createBoardTitle") }),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("label", { className: "sb-field", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: translate(locale, "boardNameLabel") }),
-                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+            }, children: /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-modal", onClick: (e) => e.stopPropagation(), children: [
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("h3", { children: translate(locale, "createBoardTitle") }),
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("label", { className: "sb-field", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { children: translate(locale, "boardNameLabel") }),
+                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
                   "input",
                   {
                     autoFocus: true,
@@ -18518,24 +18803,24 @@
                   }
                 )
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("label", { className: "sb-field", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: translate(locale, "saveFolderLabel") }),
-                /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("label", { className: "sb-field", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { children: translate(locale, "saveFolderLabel") }),
+                /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
                   "select",
                   {
                     disabled: creating,
                     onChange: (e) => setTargetFolderId(e.target.value),
                     value: targetFolderId,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("option", { value: "", children: translate(locale, "rootFolder") }),
-                      folders.map((folder) => /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("option", { value: folder.folderId, children: folder.relativePath || folder.name }, folder.folderId))
+                      /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("option", { value: "", children: translate(locale, "rootFolder") }),
+                      folders.map((folder) => /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("option", { value: folder.folderId, children: folder.relativePath || folder.name }, folder.folderId))
                     ]
                   }
                 )
               ] }),
-              createError && /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "sb-modal-error", role: "alert", children: createError }),
-              /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "sb-modal-actions", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              createError && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("p", { className: "sb-modal-error", role: "alert", children: createError }),
+              /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-modal-actions", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
                   "button",
                   {
                     className: "sb-mini-btn",
@@ -18545,7 +18830,7 @@
                     children: translate(locale, "cancel")
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
                   "button",
                   {
                     className: "sb-primary-btn",
@@ -18564,9 +18849,293 @@
     );
   }
 
-  // src/ui/components/CommandPalette.tsx
+  // src/ui/components/BoardSearchPanel.tsx
   var import_react5 = __toESM(require_react());
-  var import_jsx_runtime6 = __toESM(require_jsx_runtime());
+
+  // src/ui/canvas/board-search.ts
+  function normalize(value) {
+    return value.normalize("NFKC").trim().toLocaleLowerCase();
+  }
+  function metadataFor(index, assetId) {
+    if (!index) return void 0;
+    return index instanceof Map ? index.get(assetId) : index[assetId];
+  }
+  function mediaLabel(item, metadata) {
+    if (metadata?.displayName.trim()) return metadata.displayName.trim();
+    if (item.source.kind === "embedded") return item.source.fileName;
+    return item.source.assetId;
+  }
+  function getBoardSearchSections(items) {
+    return items.filter((item) => item.kind === "frame" && !item.hidden).map((frame) => ({ id: frame.id, title: frame.title.trim() || frame.id, frame }));
+  }
+  function hasHiddenFrameAncestor(item, frames) {
+    let frameId = item.frameId ?? null;
+    const visited = /* @__PURE__ */ new Set();
+    while (frameId && !visited.has(frameId)) {
+      const frame = frames.get(frameId);
+      if (!frame) return false;
+      if (frame.hidden) return true;
+      visited.add(frameId);
+      frameId = frame.frameId ?? null;
+    }
+    return false;
+  }
+  function searchBoardItems(query, items, metadataIndex) {
+    const needle = normalize(query);
+    if (!needle) return [];
+    const frames = new Map(
+      items.filter((item) => item.kind === "frame").map((frame) => [frame.id, frame])
+    );
+    const results = [];
+    for (const item of items) {
+      if (item.hidden || hasHiddenFrameAncestor(item, frames)) continue;
+      if (item.kind === "frame") {
+        const title = item.title.trim() || item.id;
+        if (normalize(title).includes(needle)) {
+          results.push({ id: item.id, kind: "section", label: title, item, matchedFields: ["title"] });
+        }
+        continue;
+      }
+      if (item.kind === "text" || item.kind === "sticky") {
+        const content = item.text.trim();
+        if (content && normalize(content).includes(needle)) {
+          results.push({
+            id: item.id,
+            kind: item.kind,
+            label: content.replace(/\s+/g, " ").slice(0, 100),
+            item,
+            matchedFields: ["content"]
+          });
+        }
+        continue;
+      }
+      if (item.kind === "image" || item.kind === "video" || item.kind === "audio") {
+        const metadata = item.source.kind === "asset" ? metadataFor(metadataIndex, item.source.assetId) : void 0;
+        const label = mediaLabel(item, metadata);
+        const matchedFields = [];
+        if (normalize(label).includes(needle)) matchedFields.push("name");
+        if (metadata?.tags?.some((tag) => normalize(tag).includes(needle))) matchedFields.push("tag");
+        if (matchedFields.length > 0) {
+          results.push({ id: item.id, kind: "media", label, item, matchedFields });
+        }
+      }
+    }
+    return results;
+  }
+
+  // src/ui/components/BoardSearchPanel.tsx
+  var import_jsx_runtime7 = __toESM(require_jsx_runtime());
+  function BoardSearchPanel({
+    open,
+    items,
+    mediaMetadata,
+    labels,
+    onClose,
+    onNavigate,
+    onQueryChange
+  }) {
+    const [query, setQuery] = (0, import_react5.useState)("");
+    const inputRef = (0, import_react5.useRef)(null);
+    const sections = (0, import_react5.useMemo)(() => getBoardSearchSections(items), [items]);
+    const results = (0, import_react5.useMemo)(
+      () => searchBoardItems(query, items, mediaMetadata),
+      [items, mediaMetadata, query]
+    );
+    const itemResults = (0, import_react5.useMemo)(() => results.filter((result) => result.kind !== "section"), [results]);
+    const visibleSections = (0, import_react5.useMemo)(() => {
+      const needle = query.trim().normalize("NFKC").toLocaleLowerCase();
+      return needle ? sections.filter((section) => section.title.normalize("NFKC").toLocaleLowerCase().includes(needle)) : sections;
+    }, [query, sections]);
+    (0, import_react5.useEffect)(() => {
+      if (!open) {
+        setQuery("");
+        onQueryChange?.("", /* @__PURE__ */ new Set());
+        return;
+      }
+      const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
+      return () => window.cancelAnimationFrame(frame);
+    }, [onQueryChange, open]);
+    (0, import_react5.useEffect)(() => {
+      if (!open) return;
+      onQueryChange?.(query, new Set(results.map((result) => result.id)));
+    }, [onQueryChange, open, query, results]);
+    if (!open) return null;
+    const navigate = (itemId) => {
+      onNavigate(itemId);
+      setQuery("");
+      onQueryChange?.("", /* @__PURE__ */ new Set());
+      onClose();
+    };
+    return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+      "section",
+      {
+        "aria-label": labels.title,
+        className: "sb-board-search-panel",
+        onKeyDown: (event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            onQueryChange?.("", /* @__PURE__ */ new Set());
+            onClose();
+          }
+        },
+        onMouseDown: (event) => event.stopPropagation(),
+        onWheel: (event) => event.stopPropagation(),
+        role: "dialog",
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("header", { className: "sb-board-search-header", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("strong", { children: labels.title }),
+            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+              "button",
+              {
+                "aria-label": labels.close,
+                className: "sb-icon-btn sb-board-search-close",
+                "data-hover-tip": labels.close,
+                onClick: () => {
+                  onQueryChange?.("", /* @__PURE__ */ new Set());
+                  onClose();
+                },
+                type: "button",
+                children: "\xD7"
+              }
+            )
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+            "input",
+            {
+              className: "sb-board-search-input",
+              onChange: (event) => setQuery(event.target.value),
+              placeholder: labels.placeholder,
+              ref: inputRef,
+              type: "search",
+              value: query
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)("div", { className: "sb-board-search-list", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("h3", { children: labels.sections }),
+            visibleSections.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { className: "sb-board-search-empty", children: labels.noSections }) : visibleSections.map((section) => /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+              "button",
+              {
+                className: "sb-board-search-result",
+                onClick: () => navigate(section.id),
+                type: "button",
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "sb-board-search-result-label", children: section.title }),
+                  /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "sb-board-search-result-meta", children: labels.memberCount(getFrameMemberCount(items, section.id)) })
+                ]
+              },
+              `section:${section.id}`
+            )),
+            query.trim().length > 0 && /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(import_jsx_runtime7.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("h3", { children: labels.results }),
+              itemResults.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { className: "sb-board-search-empty", children: labels.noResults }) : itemResults.map((result) => /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+                "button",
+                {
+                  className: "sb-board-search-result",
+                  onClick: () => navigate(result.id),
+                  type: "button",
+                  children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "sb-board-search-result-label", children: result.label }),
+                    /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "sb-board-search-result-meta", children: result.kind })
+                  ]
+                },
+                `item:${result.id}`
+              ))
+            ] }),
+            !query.trim() && /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("p", { className: "sb-board-search-empty", children: labels.searchHint })
+          ] })
+        ]
+      }
+    );
+  }
+
+  // src/ui/components/BoardStatusControls.tsx
+  var import_jsx_runtime8 = __toESM(require_jsx_runtime());
+  var hitAreaStyle = {
+    minWidth: 28,
+    minHeight: 28
+  };
+  function BoardStatusControls({
+    itemCount,
+    dynamicMediaCount,
+    dynamicMediaPaused,
+    countLabel,
+    pauseAllLabel,
+    resumeAllLabel,
+    onToggleDynamicMedia,
+    showCount = true,
+    showPlayback = true
+  }) {
+    const safeCount = Number.isFinite(itemCount) ? Math.max(0, Math.trunc(itemCount)) : 0;
+    const safeDynamicCount = Number.isFinite(dynamicMediaCount) ? Math.max(0, Math.trunc(dynamicMediaCount)) : 0;
+    const playbackLabel = dynamicMediaPaused ? resumeAllLabel : pauseAllLabel;
+    return /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "sb-board-status-controls", children: [
+      showCount && /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { "aria-live": "polite", className: "sb-board-status-count", children: countLabel(safeCount) }),
+      showPlayback && /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
+        "button",
+        {
+          "aria-label": playbackLabel,
+          className: "sb-icon-btn sb-board-status-playback",
+          "data-hover-tip": playbackLabel,
+          disabled: safeDynamicCount === 0,
+          onClick: onToggleDynamicMedia,
+          style: hitAreaStyle,
+          type: "button",
+          children: /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(SbIcon, { name: dynamicMediaPaused ? "play" : "pause", size: 14 })
+        }
+      )
+    ] });
+  }
+
+  // src/ui/components/ActionUndoToast.tsx
+  var import_react6 = __toESM(require_react());
+  var import_jsx_runtime9 = __toESM(require_jsx_runtime());
+  function ActionUndoToast({
+    actionKey,
+    affectedCount,
+    outsideViewportCount,
+    formatMessage,
+    undoLabel,
+    onUndo,
+    onDismiss
+  }) {
+    const dismissRef = (0, import_react6.useRef)(onDismiss);
+    dismissRef.current = onDismiss;
+    (0, import_react6.useEffect)(() => {
+      const timeoutId = window.setTimeout(() => dismissRef.current(), 5e3);
+      return () => window.clearTimeout(timeoutId);
+    }, [actionKey]);
+    if (affectedCount <= 0) return null;
+    return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+      "div",
+      {
+        "aria-live": "polite",
+        className: "sb-action-undo-toast",
+        "data-affected-count": affectedCount,
+        "data-outside-viewport-count": outsideViewportCount,
+        role: "status",
+        children: [
+          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { className: "sb-action-undo-toast__message", children: formatMessage({ affectedCount, outsideViewportCount }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+            "button",
+            {
+              className: "sb-action-undo-toast__undo",
+              onClick: () => {
+                onDismiss();
+                onUndo();
+              },
+              type: "button",
+              children: undoLabel
+            }
+          )
+        ]
+      }
+    );
+  }
+
+  // src/ui/components/CommandPalette.tsx
+  var import_react7 = __toESM(require_react());
+  var import_jsx_runtime10 = __toESM(require_jsx_runtime());
   function CommandPalette({
     open,
     locale,
@@ -18574,18 +19143,18 @@
     onClose,
     onInsertAsset
   }) {
-    const [query, setQuery] = (0, import_react5.useState)("");
-    const [assets, setAssets] = (0, import_react5.useState)([]);
-    const [activeIndex, setActiveIndex] = (0, import_react5.useState)(0);
-    const inputRef = (0, import_react5.useRef)(null);
-    (0, import_react5.useEffect)(() => {
+    const [query, setQuery] = (0, import_react7.useState)("");
+    const [assets, setAssets] = (0, import_react7.useState)([]);
+    const [activeIndex, setActiveIndex] = (0, import_react7.useState)(0);
+    const inputRef = (0, import_react7.useRef)(null);
+    (0, import_react7.useEffect)(() => {
       if (!open) return;
       setQuery("");
       setActiveIndex(0);
       const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
       return () => window.cancelAnimationFrame(frame);
     }, [open]);
-    (0, import_react5.useEffect)(() => {
+    (0, import_react7.useEffect)(() => {
       if (!open) return;
       let cancelled = false;
       const timer = window.setTimeout(() => {
@@ -18607,13 +19176,13 @@
         window.clearTimeout(timer);
       };
     }, [open, query]);
-    const entries = (0, import_react5.useMemo)(() => {
+    const entries = (0, import_react7.useMemo)(() => {
       const q = query.trim().toLowerCase();
       const matchedActions = actions.filter((a) => !q || a.label.toLowerCase().includes(q) || a.shortcut && a.shortcut.toLowerCase().includes(q)).map((action) => ({ kind: "action", key: `act:${action.id}`, action }));
       const matchedAssets = assets.slice(0, q ? 12 : 6).map((asset) => ({ kind: "asset", key: `asset:${asset.assetId}`, asset }));
       return [...matchedActions, ...matchedAssets];
     }, [actions, assets, query]);
-    (0, import_react5.useEffect)(() => {
+    (0, import_react7.useEffect)(() => {
       setActiveIndex((idx) => Math.min(idx, Math.max(0, entries.length - 1)));
     }, [entries.length]);
     if (!open) return null;
@@ -18628,7 +19197,7 @@
     };
     const actionEntries = entries.filter((e) => e.kind === "action");
     const assetEntries = entries.filter((e) => e.kind === "asset");
-    return /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
       "div",
       {
         className: "sb-cmd-backdrop",
@@ -18637,7 +19206,7 @@
           if (e.target === e.currentTarget) onClose();
         },
         onWheel: (e) => e.stopPropagation(),
-        children: /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+        children: /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
           "div",
           {
             "aria-label": translate(locale, "tabCommandTitle"),
@@ -18646,9 +19215,9 @@
             onWheel: (e) => e.stopPropagation(),
             role: "dialog",
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)("div", { className: "sb-cmd-input-row", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(SbIcon, { name: "search", size: 15 }),
-                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "sb-cmd-input-row", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: "search", size: 15 }),
+                /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
                   "input",
                   {
                     onChange: (e) => {
@@ -18675,13 +19244,13 @@
                     value: query
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("kbd", { className: "sb-kbd", children: "Esc" })
+                /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("kbd", { className: "sb-kbd", children: "Esc" })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-cmd-list", children: entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-cmd-empty", children: translate(locale, "commandPaletteEmpty") }) : /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(import_jsx_runtime6.Fragment, { children: [
-                actionEntries.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-cmd-section", children: translate(locale, "commandSectionActions") }),
+              /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { className: "sb-cmd-list", children: entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { className: "sb-cmd-empty", children: translate(locale, "commandPaletteEmpty") }) : /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(import_jsx_runtime10.Fragment, { children: [
+                actionEntries.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { className: "sb-cmd-section", children: translate(locale, "commandSectionActions") }),
                 actionEntries.map((entry) => {
                   const idx = entries.indexOf(entry);
-                  return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
                     "button",
                     {
                       className: `sb-cmd-item${idx === activeIndex ? " is-selected" : ""}`,
@@ -18689,18 +19258,18 @@
                       onMouseEnter: () => setActiveIndex(idx),
                       type: "button",
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(SbIcon, { name: entry.action.icon, size: 15 }),
-                        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "sb-cmd-label", children: entry.action.label }),
-                        entry.action.shortcut && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("kbd", { className: "sb-kbd", children: entry.action.shortcut })
+                        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: entry.action.icon, size: 15 }),
+                        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { className: "sb-cmd-label", children: entry.action.label }),
+                        entry.action.shortcut && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("kbd", { className: "sb-kbd", children: entry.action.shortcut })
                       ]
                     },
                     entry.key
                   );
                 }),
-                assetEntries.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("div", { className: "sb-cmd-section", children: translate(locale, "commandSectionAssets") }),
+                assetEntries.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { className: "sb-cmd-section", children: translate(locale, "commandSectionAssets") }),
                 assetEntries.map((entry) => {
                   const idx = entries.indexOf(entry);
-                  return /* @__PURE__ */ (0, import_jsx_runtime6.jsxs)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
                     "button",
                     {
                       className: `sb-cmd-item${idx === activeIndex ? " is-selected" : ""}`,
@@ -18708,9 +19277,9 @@
                       onMouseEnter: () => setActiveIndex(idx),
                       type: "button",
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)(SbIcon, { name: "library", size: 15 }),
-                        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "sb-cmd-label", children: entry.asset.displayName }),
-                        /* @__PURE__ */ (0, import_jsx_runtime6.jsx)("span", { className: "sb-cmd-meta", children: entry.asset.mediaType })
+                        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: "library", size: 15 }),
+                        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { className: "sb-cmd-label", children: entry.asset.displayName }),
+                        /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { className: "sb-cmd-meta", children: entry.asset.mediaType })
                       ]
                     },
                     entry.key
@@ -18725,12 +19294,22 @@
   }
 
   // src/ui/components/ContextMenu.tsx
-  var import_react6 = __toESM(require_react());
-  var import_jsx_runtime7 = __toESM(require_jsx_runtime());
+  var import_react8 = __toESM(require_react());
+  var import_jsx_runtime11 = __toESM(require_jsx_runtime());
   function ContextMenu({ x, y, entries, onClose }) {
-    const menuRef = (0, import_react6.useRef)(null);
-    const [pos, setPos] = (0, import_react6.useState)({ left: x, top: y });
-    (0, import_react6.useLayoutEffect)(() => {
+    const menuRef = (0, import_react8.useRef)(null);
+    const [pos, setPos] = (0, import_react8.useState)({ left: x, top: y });
+    const [openSubmenu, setOpenSubmenu] = (0, import_react8.useState)(null);
+    const [submenuPlacement, setSubmenuPlacement] = (0, import_react8.useState)({ id: null, side: "right", vertical: "top" });
+    const placeSubmenu = (id, rect, childCount) => {
+      const estimatedHeight = Math.min(window.innerHeight - 16, childCount * 32 + 12);
+      setSubmenuPlacement({
+        id,
+        side: rect.right + 224 <= window.innerWidth ? "right" : "left",
+        vertical: rect.top + estimatedHeight <= window.innerHeight - 8 ? "top" : "bottom"
+      });
+    };
+    (0, import_react8.useLayoutEffect)(() => {
       const el = menuRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
@@ -18741,7 +19320,7 @@
         top: Math.min(Math.max(8, y), maxTop)
       });
     }, [x, y, entries.length]);
-    (0, import_react6.useEffect)(() => {
+    (0, import_react8.useEffect)(() => {
       const onDown = (e) => {
         if (menuRef.current && menuRef.current.contains(e.target)) return;
         onClose();
@@ -18760,7 +19339,7 @@
       };
     }, [onClose]);
     if (entries.length === 0) return null;
-    return /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
       "div",
       {
         className: "sb-context-menu",
@@ -18772,12 +19351,83 @@
         style: { left: pos.left, top: pos.top },
         children: entries.map((entry) => {
           if (entry.kind === "separator") {
-            return /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "sb-ctx-sep" }, entry.id);
+            return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "sb-ctx-sep" }, entry.id);
           }
           if (entry.kind === "custom" && entry.render) {
-            return /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("div", { className: "sb-ctx-custom", children: entry.render() }, entry.id);
+            return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "sb-ctx-custom", children: entry.render() }, entry.id);
           }
-          return /* @__PURE__ */ (0, import_jsx_runtime7.jsxs)(
+          if (entry.kind === "submenu" && entry.children?.length) {
+            const isOpen = openSubmenu === entry.id;
+            const openFromPointer = (event) => {
+              placeSubmenu(entry.id, event.currentTarget.getBoundingClientRect(), entry.children.length);
+              setOpenSubmenu(entry.id);
+            };
+            return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+              "div",
+              {
+                className: "sb-ctx-submenu-anchor",
+                "data-open-side": submenuPlacement.id === entry.id ? submenuPlacement.side : "right",
+                "data-open-vertical": submenuPlacement.id === entry.id ? submenuPlacement.vertical : "top",
+                onFocus: (event) => {
+                  placeSubmenu(entry.id, event.currentTarget.getBoundingClientRect(), entry.children.length);
+                  setOpenSubmenu(entry.id);
+                },
+                onMouseEnter: openFromPointer,
+                onMouseLeave: () => setOpenSubmenu(null),
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+                    "button",
+                    {
+                      "aria-expanded": isOpen,
+                      "aria-haspopup": "menu",
+                      className: "sb-ctx-item sb-ctx-submenu-trigger",
+                      disabled: entry.disabled,
+                      onClick: (event) => {
+                        if (!isOpen) {
+                          placeSubmenu(entry.id, event.currentTarget.getBoundingClientRect(), entry.children.length);
+                        }
+                        setOpenSubmenu(entry.id);
+                      },
+                      role: "menuitem",
+                      type: "button",
+                      children: [
+                        entry.icon && /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(SbIcon, { name: entry.icon, size: 14 }),
+                        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { children: entry.label }),
+                        /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { "aria-hidden": "true", className: "sb-ctx-submenu-chevron", children: "\u203A" })
+                      ]
+                    }
+                  ),
+                  isOpen && /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "sb-context-submenu", role: "menu", children: entry.children.map((child) => {
+                    if (child.kind === "separator") return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "sb-ctx-sep" }, child.id);
+                    if (child.kind === "custom" && child.render) {
+                      return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("div", { className: "sb-ctx-custom", children: child.render() }, child.id);
+                    }
+                    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+                      "button",
+                      {
+                        className: `sb-ctx-item${child.danger ? " is-danger" : ""}`,
+                        disabled: child.disabled,
+                        onClick: () => {
+                          child.onSelect?.();
+                          onClose();
+                        },
+                        role: "menuitem",
+                        type: "button",
+                        children: [
+                          child.icon && /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(SbIcon, { name: child.icon, size: 14 }),
+                          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { children: child.label }),
+                          child.shortcut && /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { className: "sb-ctx-shortcut", children: child.shortcut })
+                        ]
+                      },
+                      child.id
+                    );
+                  }) })
+                ]
+              },
+              entry.id
+            );
+          }
+          return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
             "button",
             {
               className: `sb-ctx-item${entry.danger ? " is-danger" : ""}`,
@@ -18789,9 +19439,9 @@
               role: "menuitem",
               type: "button",
               children: [
-                entry.icon && /* @__PURE__ */ (0, import_jsx_runtime7.jsx)(SbIcon, { name: entry.icon, size: 14 }),
-                /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { children: entry.label }),
-                entry.shortcut && /* @__PURE__ */ (0, import_jsx_runtime7.jsx)("span", { className: "sb-ctx-shortcut", children: entry.shortcut })
+                entry.icon && /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(SbIcon, { name: entry.icon, size: 14 }),
+                /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { children: entry.label }),
+                entry.shortcut && /* @__PURE__ */ (0, import_jsx_runtime11.jsx)("span", { className: "sb-ctx-shortcut", children: entry.shortcut })
               ]
             },
             entry.id
@@ -18801,147 +19451,15 @@
     );
   }
 
-  // src/ui/components/ExportModal.tsx
-  var import_react7 = __toESM(require_react());
-  var import_jsx_runtime8 = __toESM(require_jsx_runtime());
-  function ExportModal({
-    open,
-    locale,
-    hasSelection,
-    frames,
-    folders,
-    defaultFolderId,
-    onClose,
-    onExport
-  }) {
-    const [scope, setScope] = (0, import_react7.useState)("all");
-    const [frameId, setFrameId] = (0, import_react7.useState)(frames[0]?.id ?? "");
-    const [format, setFormat] = (0, import_react7.useState)("png");
-    const [scale, setScale] = (0, import_react7.useState)(2);
-    const [targetFolderId, setTargetFolderId] = (0, import_react7.useState)(defaultFolderId ?? "");
-    const [busy, setBusy] = (0, import_react7.useState)(false);
-    const [errorMsg, setErrorMsg] = (0, import_react7.useState)(null);
-    (0, import_react7.useEffect)(() => {
-      if (!open) return;
-      setScope((cur) => {
-        if (cur === "selection" && !hasSelection) return "all";
-        if (cur === "frame" && frames.length === 0) return "all";
-        return cur;
-      });
-      setFrameId((cur) => cur && frames.some((f) => f.id === cur) ? cur : frames[0]?.id ?? "");
-      setTargetFolderId(defaultFolderId ?? "");
-      setErrorMsg(null);
-    }, [open, hasSelection, frames, defaultFolderId]);
-    (0, import_react7.useEffect)(() => {
-      if (!open) return;
-      const onKey = (e) => {
-        if (e.key === "Escape" && !busy) {
-          e.stopPropagation();
-          onClose();
-        }
-      };
-      window.addEventListener("keydown", onKey, true);
-      return () => window.removeEventListener("keydown", onKey, true);
-    }, [open, busy, onClose]);
-    if (!open) return null;
-    const run = async (destination) => {
-      setBusy(true);
-      setErrorMsg(null);
-      try {
-        await onExport({
-          scope,
-          ...scope === "frame" ? { frameId: frameId || frames[0]?.id } : {},
-          format,
-          scale,
-          destination,
-          targetFolderId: targetFolderId || null
-        });
-        onClose();
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusy(false);
-      }
-    };
-    return /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("div", { className: "sb-modal-backdrop", onClick: onClose, children: /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "sb-modal", onClick: (e) => e.stopPropagation(), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("h3", { children: translate(locale, "exportModalTitle") }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { className: "sb-field", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: translate(locale, "exportScope") }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)(
-          "select",
-          {
-            onChange: (e) => setScope(e.target.value),
-            value: scope,
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "all", children: translate(locale, "exportScopeAll") }),
-              hasSelection && /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "selection", children: translate(locale, "exportScopeSelection") }),
-              frames.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "frame", children: translate(locale, "exportScopeFrame") })
-            ]
-          }
-        )
-      ] }),
-      scope === "frame" && frames.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { className: "sb-field", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: "Frame" }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("select", { onChange: (e) => setFrameId(e.target.value), value: frameId || frames[0]?.id, children: frames.map((f) => /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: f.id, children: f.title }, f.id)) })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { className: "sb-field", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: translate(locale, "exportFormat") }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("select", { onChange: (e) => setFormat(e.target.value), value: format, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "png", children: "PNG" }),
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "jpeg", children: "JPEG" }),
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "svg", children: "SVG" })
-        ] })
-      ] }),
-      format !== "svg" && /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { className: "sb-field", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: translate(locale, "exportScale") }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("select", { onChange: (e) => setScale(Number(e.target.value)), value: scale, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: 1, children: "1x" }),
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: 2, children: "2x" })
-        ] })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("label", { className: "sb-field", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("span", { children: translate(locale, "saveFolderLabel") }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("select", { onChange: (e) => setTargetFolderId(e.target.value), value: targetFolderId, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: "", children: translate(locale, "rootFolder") }),
-          folders.map((folder) => /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("option", { value: folder.folderId, children: folder.relativePath || folder.name }, folder.folderId))
-        ] })
-      ] }),
-      errorMsg && /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("p", { className: "sb-modal-error", role: "alert", children: errorMsg }),
-      /* @__PURE__ */ (0, import_jsx_runtime8.jsxs)("div", { className: "sb-modal-actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)("button", { className: "sb-mini-btn", onClick: onClose, type: "button", children: translate(locale, "cancel") }),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
-          "button",
-          {
-            className: "sb-mini-btn",
-            disabled: busy,
-            onClick: () => void run("download"),
-            type: "button",
-            children: translate(locale, "exportDownload")
-          }
-        ),
-        /* @__PURE__ */ (0, import_jsx_runtime8.jsx)(
-          "button",
-          {
-            className: "sb-primary-btn",
-            disabled: busy,
-            onClick: () => void run("library"),
-            type: "button",
-            children: translate(locale, "exportToSerpent")
-          }
-        )
-      ] })
-    ] }) });
-  }
-
   // src/ui/components/LibraryDrawer.tsx
-  var import_react8 = __toESM(require_react());
-  var import_jsx_runtime9 = __toESM(require_jsx_runtime());
+  var import_react9 = __toESM(require_react());
+  var import_jsx_runtime12 = __toESM(require_jsx_runtime());
   function LibraryThumb({ asset }) {
-    const [stage, setStage] = (0, import_react8.useState)(
+    const [stage, setStage] = (0, import_react9.useState)(
       () => asset.mediaType === "audio" || asset.mediaType === "other" ? "fallback" : "thumbnail"
     );
     if (stage === "fallback" || !asset.assetId) {
-      return /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { className: "sb-drawer-thumb-fallback", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-drawer-thumb-fallback", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
         SbIcon,
         {
           name: asset.mediaType === "audio" ? "audio" : asset.mediaType === "other" ? "file" : "image-fallback",
@@ -18949,7 +19467,7 @@
         }
       ) });
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
       "img",
       {
         alt: asset.displayName,
@@ -18962,18 +19480,18 @@
     );
   }
   function LibraryDrawer({ open, locale, onClose, onInsertAsset, onPointerDragAsset }) {
-    const suppressNextClickRef = (0, import_react8.useRef)(false);
-    const [query, setQuery] = (0, import_react8.useState)("");
-    const [folderId, setFolderId] = (0, import_react8.useState)("");
-    const [collectionId, setCollectionId] = (0, import_react8.useState)("");
-    const [tagName, setTagName] = (0, import_react8.useState)("");
-    const [folders, setFolders] = (0, import_react8.useState)([]);
-    const [collections, setCollections] = (0, import_react8.useState)([]);
-    const [tags, setTags] = (0, import_react8.useState)([]);
-    const [items, setItems] = (0, import_react8.useState)([]);
-    const [loading, setLoading] = (0, import_react8.useState)(false);
-    const [drawerWidth, setDrawerWidth] = (0, import_react8.useState)(296);
-    (0, import_react8.useEffect)(() => {
+    const suppressNextClickRef = (0, import_react9.useRef)(false);
+    const [query, setQuery] = (0, import_react9.useState)("");
+    const [folderId, setFolderId] = (0, import_react9.useState)("");
+    const [collectionId, setCollectionId] = (0, import_react9.useState)("");
+    const [tagName, setTagName] = (0, import_react9.useState)("");
+    const [folders, setFolders] = (0, import_react9.useState)([]);
+    const [collections, setCollections] = (0, import_react9.useState)([]);
+    const [tags, setTags] = (0, import_react9.useState)([]);
+    const [items, setItems] = (0, import_react9.useState)([]);
+    const [loading, setLoading] = (0, import_react9.useState)(false);
+    const [drawerWidth, setDrawerWidth] = (0, import_react9.useState)(296);
+    (0, import_react9.useEffect)(() => {
       if (!open) return;
       let cancelled = false;
       void Promise.all([
@@ -18990,7 +19508,7 @@
         cancelled = true;
       };
     }, [open]);
-    (0, import_react8.useEffect)(() => {
+    (0, import_react9.useEffect)(() => {
       if (!open) return;
       let cancelled = false;
       const timer = window.setTimeout(() => {
@@ -19035,14 +19553,14 @@
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
       "aside",
       {
         className: "sb-library-drawer",
         onMouseDown: (e) => e.stopPropagation(),
         style: { width: drawerWidth },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
             "div",
             {
               "aria-hidden": "true",
@@ -19050,26 +19568,26 @@
               onMouseDown: handleStartResizeWidth
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "sb-drawer-header", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "sb-drawer-title", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("strong", { children: translate(locale, "toggleLibraryDrawer") }),
-              items.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { className: "sb-drawer-count", children: items.length })
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-drawer-header", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-drawer-title", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("strong", { children: translate(locale, "toggleLibraryDrawer") }),
+              items.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-drawer-count", children: items.length })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
               "button",
               {
                 "aria-label": translate(locale, "collapseLabel"),
                 className: "sb-icon-btn sb-icon-btn--sm sb-icon-btn--ghost",
+                "data-hover-tip": translate(locale, "collapseLabel"),
                 onClick: onClose,
-                title: translate(locale, "collapseLabel"),
                 type: "button",
-                children: /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(SbIcon, { name: "panel-right-close", size: 14 })
+                children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "panel-right-close", size: 14 })
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "sb-drawer-search", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { className: "sb-drawer-search-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(SbIcon, { name: "search", size: 13 }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-drawer-search", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-drawer-search-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "search", size: 13 }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
               "input",
               {
                 onChange: (e) => setQuery(e.target.value),
@@ -19078,56 +19596,56 @@
                 value: query
               }
             ),
-            query && /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(
+            query && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
               "button",
               {
                 "aria-label": translate(locale, "cancel"),
                 className: "sb-drawer-search-clear",
                 onClick: () => setQuery(""),
                 type: "button",
-                children: /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(SbIcon, { name: "close", size: 11 })
+                children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "close", size: 11 })
               }
             )
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "sb-drawer-filters", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { className: `sb-drawer-filter-pill${folderId ? " is-active" : ""}`, children: /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-drawer-filters", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: `sb-drawer-filter-pill${folderId ? " is-active" : ""}`, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
               "select",
               {
                 "aria-label": translate(locale, "folderFilterAll"),
                 onChange: (e) => setFolderId(e.target.value),
                 value: folderId,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("option", { value: "", children: translate(locale, "folderFilterAll") }),
-                  folders.map((folder) => /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("option", { value: folder.folderId, children: folder.relativePath || folder.name }, folder.folderId))
+                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "", children: translate(locale, "folderFilterAll") }),
+                  folders.map((folder) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: folder.folderId, children: folder.relativePath || folder.name }, folder.folderId))
                 ]
               }
             ) }),
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { className: `sb-drawer-filter-pill${collectionId ? " is-active" : ""}`, children: /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: `sb-drawer-filter-pill${collectionId ? " is-active" : ""}`, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
               "select",
               {
                 "aria-label": translate(locale, "collectionFilterAll"),
                 onChange: (e) => setCollectionId(e.target.value),
                 value: collectionId,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("option", { value: "", children: translate(locale, "collectionFilterAll") }),
-                  collections.map((col) => /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("option", { value: col.collectionId, children: col.name }, col.collectionId))
+                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "", children: translate(locale, "collectionFilterAll") }),
+                  collections.map((col) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: col.collectionId, children: col.name }, col.collectionId))
                 ]
               }
             ) }),
-            /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { className: `sb-drawer-filter-pill${tagName ? " is-active" : ""}`, children: /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: `sb-drawer-filter-pill${tagName ? " is-active" : ""}`, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
               "select",
               {
                 "aria-label": translate(locale, "tagFilterAll"),
                 onChange: (e) => setTagName(e.target.value),
                 value: tagName,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("option", { value: "", children: translate(locale, "tagFilterAll") }),
-                  tags.map((tag) => /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("option", { value: tag.name, children: tag.name }, tag.tagId))
+                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "", children: translate(locale, "tagFilterAll") }),
+                  tags.map((tag) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: tag.name, children: tag.name }, tag.tagId))
                 ]
               }
             ) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { className: "sb-drawer-grid", children: loading && items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { className: "sb-drawer-empty", children: "\u2026" }) : items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("div", { className: "sb-drawer-empty", children: translate(locale, "libraryEmpty") }) : items.map((asset) => /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-drawer-grid", children: loading && items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-drawer-empty", children: "\u2026" }) : items.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-drawer-empty", children: translate(locale, "libraryEmpty") }) : items.map((asset) => /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
             "button",
             {
               className: "sb-drawer-card",
@@ -19145,14 +19663,14 @@
                   suppressNextClickRef.current = true;
                 });
               },
-              title: `${asset.displayName} \u2014 ${translate(locale, "addToBoard")}`,
+              "data-hover-tip": `${asset.displayName} \u2014 ${translate(locale, "addToBoard")}`,
               type: "button",
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime9.jsxs)("div", { className: "sb-drawer-card-thumb", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(LibraryThumb, { asset }),
-                  /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { className: "sb-drawer-card-add", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime9.jsx)(SbIcon, { name: "plus", size: 12 }) })
+                /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-drawer-card-thumb", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(LibraryThumb, { asset }),
+                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-drawer-card-add", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "plus", size: 12 }) })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime9.jsx)("span", { className: "sb-drawer-card-name", children: asset.displayName })
+                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-drawer-card-name", children: asset.displayName })
               ]
             },
             asset.assetId
@@ -19162,9 +19680,189 @@
     );
   }
 
+  // src/ui/components/HoverTipHost.tsx
+  var import_react10 = __toESM(require_react());
+  var import_react_dom2 = __toESM(require_react_dom());
+  var import_jsx_runtime13 = __toESM(require_jsx_runtime());
+  var HOVER_DELAY_MS = 420;
+  var HIDE_DELAY_MS = 60;
+  var VIEWPORT_GUTTER = 8;
+  var TOOLTIP_ID = "serpentboard-hover-tip";
+  function findTipTarget(target) {
+    if (!(target instanceof Element)) return null;
+    const element = target.closest("[data-hover-tip], [data-tip], [title]");
+    if (!element) return null;
+    const hasDataTip = element.hasAttribute("data-tip");
+    const dataTip = element.dataset.tip?.trim() ?? "";
+    const title = element.getAttribute("title")?.trim() ?? "";
+    const label = hasDataTip ? dataTip : title || element.dataset.hoverTip?.trim() || "";
+    if (label && title && !hasDataTip) element.dataset.hoverTip = label;
+    if (element.hasAttribute("title")) element.removeAttribute("title");
+    return label ? element : null;
+  }
+  function tooltipFor(element) {
+    const label = element.dataset.hoverTip?.trim();
+    if (!label) return null;
+    const rect = element.getBoundingClientRect();
+    const placement = rect.top > 54 ? "above" : "below";
+    return {
+      target: element,
+      label,
+      shortcut: element.dataset.hoverTipShortcut?.trim() || null,
+      left: rect.left + rect.width / 2,
+      top: placement === "above" ? rect.top - 8 : rect.bottom + 8,
+      placement
+    };
+  }
+  function HoverTipHost({ children }) {
+    const [tip, setTip] = (0, import_react10.useState)(null);
+    const tooltipRef = (0, import_react10.useRef)(null);
+    const hoverTargetRef = (0, import_react10.useRef)(null);
+    const focusTargetRef = (0, import_react10.useRef)(null);
+    const candidateRef = (0, import_react10.useRef)(null);
+    const showTimerRef = (0, import_react10.useRef)(null);
+    const hideTimerRef = (0, import_react10.useRef)(null);
+    (0, import_react10.useEffect)(() => {
+      const clearShowTimer = () => {
+        if (showTimerRef.current !== null) {
+          window.clearTimeout(showTimerRef.current);
+          showTimerRef.current = null;
+        }
+      };
+      const clearHideTimer = () => {
+        if (hideTimerRef.current !== null) {
+          window.clearTimeout(hideTimerRef.current);
+          hideTimerRef.current = null;
+        }
+      };
+      const updateCandidate = () => {
+        const candidate = hoverTargetRef.current ?? focusTargetRef.current;
+        if (candidate === candidateRef.current) return;
+        candidateRef.current = candidate;
+        clearShowTimer();
+        clearHideTimer();
+        setTip(null);
+        if (!candidate) return;
+        showTimerRef.current = window.setTimeout(() => {
+          showTimerRef.current = null;
+          if (candidateRef.current !== candidate || !candidate.isConnected) return;
+          setTip(tooltipFor(candidate));
+        }, HOVER_DELAY_MS);
+      };
+      const onPointerOver = (event) => {
+        if (event.pointerType === "touch") return;
+        const next = findTipTarget(event.target);
+        const previous = findTipTarget(event.relatedTarget);
+        if (next === previous) return;
+        hoverTargetRef.current = next;
+        updateCandidate();
+      };
+      const onPointerOut = (event) => {
+        if (event.pointerType === "touch") return;
+        const previous = findTipTarget(event.target);
+        const next = findTipTarget(event.relatedTarget);
+        if (next === previous) return;
+        hoverTargetRef.current = next;
+        if (!next && candidateRef.current === previous && focusTargetRef.current) {
+          updateCandidate();
+          return;
+        }
+        if (!next && candidateRef.current === previous) {
+          clearShowTimer();
+          clearHideTimer();
+          hideTimerRef.current = window.setTimeout(() => {
+            hideTimerRef.current = null;
+            if (hoverTargetRef.current === null && candidateRef.current === previous) {
+              candidateRef.current = null;
+              setTip(null);
+            }
+          }, HIDE_DELAY_MS);
+          return;
+        }
+        updateCandidate();
+      };
+      const onFocusIn = (event) => {
+        focusTargetRef.current = findTipTarget(event.target);
+        updateCandidate();
+      };
+      const onFocusOut = (event) => {
+        const previous = findTipTarget(event.target);
+        const next = findTipTarget(event.relatedTarget);
+        if (next === previous) return;
+        focusTargetRef.current = next;
+        updateCandidate();
+      };
+      const hideForViewportChange = () => {
+        clearShowTimer();
+        clearHideTimer();
+        candidateRef.current = null;
+        hoverTargetRef.current = null;
+        focusTargetRef.current = null;
+        setTip(null);
+      };
+      document.addEventListener("pointerover", onPointerOver, true);
+      document.addEventListener("pointerout", onPointerOut, true);
+      document.addEventListener("focusin", onFocusIn, true);
+      document.addEventListener("focusout", onFocusOut, true);
+      window.addEventListener("scroll", hideForViewportChange, true);
+      window.addEventListener("resize", hideForViewportChange);
+      return () => {
+        clearShowTimer();
+        clearHideTimer();
+        document.removeEventListener("pointerover", onPointerOver, true);
+        document.removeEventListener("pointerout", onPointerOut, true);
+        document.removeEventListener("focusin", onFocusIn, true);
+        document.removeEventListener("focusout", onFocusOut, true);
+        window.removeEventListener("scroll", hideForViewportChange, true);
+        window.removeEventListener("resize", hideForViewportChange);
+      };
+    }, []);
+    (0, import_react10.useLayoutEffect)(() => {
+      if (!tip || !tooltipRef.current) return;
+      const rect = tooltipRef.current.getBoundingClientRect();
+      const shift = rect.left < VIEWPORT_GUTTER ? VIEWPORT_GUTTER - rect.left : rect.right > window.innerWidth - VIEWPORT_GUTTER ? window.innerWidth - VIEWPORT_GUTTER - rect.right : 0;
+      if (shift !== 0) {
+        setTip((current) => current && { ...current, left: current.left + shift });
+      }
+    }, [tip]);
+    (0, import_react10.useEffect)(() => {
+      if (!tip) return;
+      const original = tip.target.getAttribute("aria-describedby");
+      const ids = new Set((original ?? "").split(/\s+/).filter(Boolean));
+      ids.add(TOOLTIP_ID);
+      tip.target.setAttribute("aria-describedby", [...ids].join(" "));
+      return () => {
+        const current = new Set((tip.target.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean));
+        current.delete(TOOLTIP_ID);
+        if (current.size > 0) tip.target.setAttribute("aria-describedby", [...current].join(" "));
+        else tip.target.removeAttribute("aria-describedby");
+      };
+    }, [tip]);
+    return /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)(import_jsx_runtime13.Fragment, { children: [
+      children,
+      tip && typeof document !== "undefined" && (0, import_react_dom2.createPortal)(
+        /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)(
+          "div",
+          {
+            className: `sb-hover-tip sb-hover-tip--${tip.placement}`,
+            id: TOOLTIP_ID,
+            role: "tooltip",
+            ref: tooltipRef,
+            style: { left: tip.left, top: tip.top },
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { children: tip.label }),
+              tip.shortcut && /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("kbd", { children: tip.shortcut })
+            ]
+          }
+        ),
+        document.body
+      )
+    ] });
+  }
+
   // src/ui/components/MediaNode.tsx
-  var import_react9 = __toESM(require_react());
-  var import_jsx_runtime10 = __toESM(require_jsx_runtime());
+  var import_react11 = __toESM(require_react());
+  var import_jsx_runtime14 = __toESM(require_jsx_runtime());
   function formatMediaTime(seconds) {
     if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
     const total = Math.floor(seconds);
@@ -19173,7 +19871,7 @@
     return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
   }
   var PLAYBACK_RATES2 = [0.5, 1, 1.5, 2];
-  var MediaNode = (0, import_react9.memo)(function MediaNode2({
+  var MediaNode = (0, import_react11.memo)(function MediaNode2({
     item,
     src,
     selected,
@@ -19186,28 +19884,33 @@
     onExtractVideoFrame,
     onStartResize,
     registerImageEl,
-    registerVideoEl
+    registerVideoEl,
+    forcePaused = false,
+    resumeAfterGlobalPause = false,
+    onGlobalResumeConsumed
   }) {
-    const imgRef = (0, import_react9.useRef)(null);
-    const videoRef = (0, import_react9.useRef)(null);
-    const [hovered, setHovered] = (0, import_react9.useState)(false);
-    const [playing, setPlaying] = (0, import_react9.useState)(false);
-    const [displayedSrc, setDisplayedSrc] = (0, import_react9.useState)("");
-    const [staticGifSrc, setStaticGifSrc] = (0, import_react9.useState)("");
-    const [fallbackMode, setFallbackMode] = (0, import_react9.useState)(false);
-    const [currentTime, setCurrentTime] = (0, import_react9.useState)(item.kind === "video" ? item.posterTime : 0);
-    const [duration, setDuration] = (0, import_react9.useState)(
+    const imgRef = (0, import_react11.useRef)(null);
+    const videoRef = (0, import_react11.useRef)(null);
+    const resumedAfterGlobalPauseRef = (0, import_react11.useRef)(false);
+    const [hovered, setHovered] = (0, import_react11.useState)(false);
+    const [playing, setPlaying] = (0, import_react11.useState)(false);
+    const [displayedSrc, setDisplayedSrc] = (0, import_react11.useState)("");
+    const [staticGifSrc, setStaticGifSrc] = (0, import_react11.useState)("");
+    const [fallbackMode, setFallbackMode] = (0, import_react11.useState)(false);
+    const [currentTime, setCurrentTime] = (0, import_react11.useState)(item.kind === "video" ? item.posterTime : 0);
+    const [duration, setDuration] = (0, import_react11.useState)(
       item.kind === "video" && typeof item.durationMs === "number" && item.durationMs > 0 ? item.durationMs / 1e3 : 0
     );
     const assetKey = item.source.kind === "asset" ? `asset:${item.source.assetId}` : `emb:${item.source.attachmentId}`;
-    const displayedSrcRef = (0, import_react9.useRef)(displayedSrc);
+    const displayedSrcRef = (0, import_react11.useRef)(displayedSrc);
     displayedSrcRef.current = displayedSrc;
-    (0, import_react9.useEffect)(() => {
+    (0, import_react11.useEffect)(() => {
       setDisplayedSrc("");
       setStaticGifSrc("");
       setFallbackMode(false);
+      resumedAfterGlobalPauseRef.current = false;
     }, [assetKey]);
-    (0, import_react9.useEffect)(() => {
+    (0, import_react11.useEffect)(() => {
       if (item.kind !== "image") return;
       if (!src) {
         if (!displayedSrcRef.current) setFallbackMode(true);
@@ -19255,8 +19958,8 @@
     const isGif = item.kind === "image" && (item.source.kind === "embedded" ? item.source.mimeType === "image/gif" || item.source.fileName.toLowerCase().endsWith(".gif") : Boolean(
       (linkedAsset?.displayName || linkedAsset?.relativeFilePath || "").toLowerCase().endsWith(".gif")
     ));
-    const gifAutoPlay = item.kind === "image" ? item.autoPlay !== false : false;
-    (0, import_react9.useEffect)(() => {
+    const gifAutoPlay = item.kind === "image" ? item.autoPlay !== false && !forcePaused : false;
+    (0, import_react11.useEffect)(() => {
       if (!isGif || !isEmbedded || gifAutoPlay || !displayedSrc) {
         setStaticGifSrc("");
         return;
@@ -19283,16 +19986,16 @@
         cancelled = true;
       };
     }, [displayedSrc, gifAutoPlay, isEmbedded, isGif]);
-    const fileLabel = (0, import_react9.useMemo)(() => {
+    const fileLabel = (0, import_react11.useMemo)(() => {
       const name = item.source.kind === "embedded" ? item.source.fileName : linkedAsset?.displayName ?? item.source.assetId;
       const dot = name.lastIndexOf(".");
       const ext = dot > 0 ? name.slice(dot + 1).toUpperCase() : "";
       return { name, ext };
     }, [item.source, linkedAsset?.displayName]);
     const videoPosterTime = item.kind === "video" ? item.posterTime : 0;
-    const videoAutoPlay = item.kind === "video" ? item.autoPlay === true : false;
+    const videoAutoPlay = item.kind === "video" ? item.autoPlay === true && !forcePaused : false;
     const videoPlaybackRate = item.kind === "video" ? item.playbackRate : 1;
-    (0, import_react9.useEffect)(() => {
+    (0, import_react11.useEffect)(() => {
       if (item.kind !== "video") return;
       const video = videoRef.current;
       if (!video) return;
@@ -19301,28 +20004,43 @@
         video.currentTime = videoPosterTime;
       }
     }, [item.kind, videoPosterTime]);
-    (0, import_react9.useEffect)(() => {
+    (0, import_react11.useEffect)(() => {
       if (item.kind !== "video") return;
       const video = videoRef.current;
       if (!video) return;
       video.playbackRate = videoPlaybackRate || 1;
     }, [item.kind, videoPlaybackRate]);
-    (0, import_react9.useEffect)(() => {
+    (0, import_react11.useEffect)(() => {
       if (item.kind !== "video") return;
       const video = videoRef.current;
       if (!video) return;
-      if (videoAutoPlay) {
+      if (forcePaused) {
+        resumedAfterGlobalPauseRef.current = false;
+        if (!video.paused) video.pause();
+      } else if (resumeAfterGlobalPause && !resumedAfterGlobalPauseRef.current) {
+        if (video.paused && video.readyState >= 1) {
+          video.playbackRate = videoPlaybackRate || 1;
+          void video.play().then(() => {
+            if (video.paused || forcePaused) return;
+            resumedAfterGlobalPauseRef.current = true;
+            onGlobalResumeConsumed?.(item.id);
+          }).catch(() => setPlaying(false));
+        } else if (!video.paused) {
+          resumedAfterGlobalPauseRef.current = true;
+          onGlobalResumeConsumed?.(item.id);
+        }
+      } else if (videoAutoPlay) {
         if (video.paused && video.readyState >= 1) {
           video.playbackRate = videoPlaybackRate || 1;
           void video.play().catch(() => setPlaying(false));
         }
-      } else if (!video.paused) {
+      } else if (!video.paused && !resumedAfterGlobalPauseRef.current) {
         video.pause();
       }
-    }, [item.kind, videoPlaybackRate, videoAutoPlay]);
+    }, [forcePaused, item.id, item.kind, onGlobalResumeConsumed, resumeAfterGlobalPause, videoPlaybackRate, videoAutoPlay]);
     const toggleVideoPlay = () => {
       const v = videoRef.current;
-      if (!v || item.kind !== "video") return;
+      if (!v || item.kind !== "video" || forcePaused) return;
       if (v.paused) {
         v.playbackRate = item.playbackRate || 1;
         void v.play().catch(() => {
@@ -19340,7 +20058,7 @@
     const safeY = Number.isFinite(item.y) ? item.y : 0;
     const safeW = Number.isFinite(item.w) ? Math.max(40, item.w) : 300;
     const safeH = Number.isFinite(item.h) ? Math.max(40, item.h) : 200;
-    return /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
       "div",
       {
         className: `sb-node sb-media-node${selected ? " is-selected" : ""}${item.locked ? " is-locked" : ""}`,
@@ -19362,11 +20080,11 @@
           transform: item.rotation ? `rotate(${item.rotation}deg)` : void 0
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { className: "sb-media-clip", children: item.kind === "image" ? fallbackMode || !displayedSrc && isNonVisualFile ? /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "sb-media-fallback", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: isNonVisualFile ? "file" : "image-fallback", size: 24 }),
-            fileLabel.ext && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { className: "sb-media-ext-pill", children: fileLabel.ext }),
-            /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { title: fileLabel.name, children: fileLabel.name })
-          ] }) : !displayedSrc ? /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("div", { className: "sb-media-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("div", { className: "sb-media-clip", children: item.kind === "image" ? fallbackMode || !displayedSrc && isNonVisualFile ? /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "sb-media-fallback", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SbIcon, { name: isNonVisualFile ? "file" : "image-fallback", size: 24 }),
+            fileLabel.ext && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "sb-media-ext-pill", children: fileLabel.ext }),
+            /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { title: fileLabel.name, children: fileLabel.name })
+          ] }) : !displayedSrc ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("div", { className: "sb-media-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
             "img",
             {
               alt: fileLabel.name,
@@ -19391,8 +20109,8 @@
                 transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`
               }
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(import_jsx_runtime10.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+          ) : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
               "video",
               {
                 className: "sb-media-video",
@@ -19415,7 +20133,7 @@
                       durationMs: Number.isFinite(v.duration) ? Math.round(v.duration * 1e3) : void 0
                     }, false);
                   }
-                  if (item.kind === "video" && item.autoPlay === true && v.paused) {
+                  if (item.kind === "video" && !forcePaused && (item.autoPlay === true || resumeAfterGlobalPause) && v.paused) {
                     void v.play().catch(() => setPlaying(false));
                   }
                 },
@@ -19431,7 +20149,7 @@
                 src
               }
             ),
-            !playing && hovered && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+            !playing && hovered && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
               "button",
               {
                 "aria-label": translate(locale, "playMedia"),
@@ -19443,46 +20161,46 @@
                 onDoubleClick: (e) => e.stopPropagation(),
                 onMouseDown: (e) => e.stopPropagation(),
                 type: "button",
-                children: /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: "play", size: 18 })
+                children: /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SbIcon, { name: "play", size: 18 })
               }
             )
           ] }) }),
-          isEmbedded && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+          isEmbedded && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
             "div",
             {
               className: "sb-embedded-chip",
               "aria-label": translate(locale, "embeddedBadge"),
               title: translate(locale, "embeddedBadge"),
-              children: /* @__PURE__ */ (0, import_jsx_runtime10.jsx)("span", { className: "sb-embedded-label", children: translate(locale, "embeddedBadge") })
+              children: /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "sb-embedded-label", children: translate(locale, "embeddedBadge") })
             }
           ),
-          isMissing && /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("div", { className: "sb-missing-badge", title: translate(locale, "missingBadge"), children: [
+          isMissing && /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("div", { className: "sb-missing-badge", title: translate(locale, "missingBadge"), children: [
             "! ",
             translate(locale, "missingBadge")
           ] }),
-          item.kind === "video" && (hovered || playing || selected) && /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
+          item.kind === "video" && (hovered || playing || selected) && /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
             "div",
             {
               className: "sb-video-controls",
               onDoubleClick: (e) => e.stopPropagation(),
               onMouseDown: (e) => e.stopPropagation(),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
                   "button",
                   {
                     "aria-label": translate(locale, playing ? "pauseMedia" : "playMedia"),
                     className: "sb-vc-btn",
                     onClick: toggleVideoPlay,
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: playing ? "pause" : "play", size: 13 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SbIcon, { name: playing ? "pause" : "play", size: 13 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)("span", { className: "sb-vc-time", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("span", { className: "sb-vc-time", children: [
                   formatMediaTime(currentTime),
                   " / ",
                   formatMediaTime(duration)
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
                   "input",
                   {
                     className: "sb-vc-slider",
@@ -19500,7 +20218,7 @@
                     value: Math.min(currentTime, Math.max(0.1, duration || 1))
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime10.jsxs)(
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
                   "button",
                   {
                     "aria-label": translate(locale, "playbackSpeed"),
@@ -19519,7 +20237,7 @@
                     ]
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
                   "button",
                   {
                     "aria-label": translate(locale, "muteToggle"),
@@ -19527,10 +20245,10 @@
                     onClick: () => onUpdateItem(item.id, { muted: !item.muted }, true),
                     title: translate(locale, "muteToggle"),
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: item.muted ? "volume-mute" : "volume", size: 13 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SbIcon, { name: item.muted ? "volume-mute" : "volume", size: 13 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
                   "button",
                   {
                     className: "sb-vc-btn",
@@ -19539,18 +20257,19 @@
                     },
                     title: translate(locale, "extractFrame"),
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(SbIcon, { name: "image-fallback", size: 12 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SbIcon, { name: "image-fallback", size: 12 })
                   }
                 )
               ]
             }
           ),
-          selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(import_jsx_runtime10.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime10.jsx)(
+          selected && !item.locked && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(import_jsx_runtime14.Fragment, { children: ["nw", "ne", "sw", "se"].map((handle) => /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
             "div",
             {
               className: `sb-resize-handle is-${handle}${isCropping ? " is-crop" : ""}`,
               onMouseDown: (e) => {
                 if (e.button !== 0) return;
+                if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onStartResize(e, item, handle);
@@ -19563,9 +20282,30 @@
     );
   });
 
+  // src/ui/components/MissingAssetRepair.tsx
+  var import_react12 = __toESM(require_react());
+  var import_jsx_runtime15 = __toESM(require_jsx_runtime());
+  var badgeHitArea = { minWidth: 28, minHeight: 28 };
+  function MissingAssetCountChip({ count, label, onJumpToFirst }) {
+    const safeCount = Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
+    if (safeCount === 0) return null;
+    return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+      "button",
+      {
+        "aria-label": label(safeCount),
+        className: "sb-missing-count-chip",
+        "data-hover-tip": label(safeCount),
+        onClick: onJumpToFirst,
+        style: badgeHitArea,
+        type: "button",
+        children: label(safeCount)
+      }
+    );
+  }
+
   // src/ui/components/Minimap.tsx
-  var import_react10 = __toESM(require_react());
-  var import_jsx_runtime11 = __toESM(require_jsx_runtime());
+  var import_react13 = __toESM(require_react());
+  var import_jsx_runtime16 = __toESM(require_jsx_runtime());
   function Minimap({
     items,
     viewport,
@@ -19575,7 +20315,7 @@
     onCollapse,
     collapseTitle
   }) {
-    const [size, setSize] = (0, import_react10.useState)({
+    const [size, setSize] = (0, import_react13.useState)({
       width: 192,
       height: 124
     });
@@ -19619,7 +20359,7 @@
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)(
       "div",
       {
         className: "sb-minimap",
@@ -19646,7 +20386,7 @@
         },
         style: { width: mapW, height: mapH },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
             "div",
             {
               "aria-hidden": "true",
@@ -19654,7 +20394,7 @@
               onMouseDown: handleStartResize
             }
           ),
-          onCollapse && /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+          onCollapse && /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
             "button",
             {
               "aria-label": collapseTitle ?? "Collapse",
@@ -19666,14 +20406,14 @@
               onMouseDown: (e) => e.stopPropagation(),
               title: collapseTitle,
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(SbIcon, { name: "minus", size: 12 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(SbIcon, { name: "minus", size: 12 })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime11.jsxs)("svg", { width: mapW, height: mapH, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("svg", { width: mapW, height: mapH, children: [
             visibleItems.map((item) => {
               const b = getItemBounds(item);
               const isFrame = item.kind === "frame";
-              return /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
                 "rect",
                 {
                   fill: isFrame ? "color-mix(in srgb, var(--sb-accent) 18%, transparent)" : "color-mix(in srgb, var(--sb-secondary) 55%, transparent)",
@@ -19688,7 +20428,7 @@
                 item.id
               );
             }),
-            /* @__PURE__ */ (0, import_jsx_runtime11.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
               "rect",
               {
                 fill: "color-mix(in srgb, var(--sb-accent) 14%, transparent)",
@@ -19708,8 +20448,8 @@
   }
 
   // src/ui/components/PropertyBar.tsx
-  var import_react11 = __toESM(require_react());
-  var import_jsx_runtime12 = __toESM(require_jsx_runtime());
+  var import_react14 = __toESM(require_react());
+  var import_jsx_runtime17 = __toESM(require_jsx_runtime());
   var PALETTE_SWATCHES = [
     "#F8FAFC",
     "#1E293B",
@@ -19735,7 +20475,7 @@
     { value: "dotted", icon: "line-dotted", labelKey: "lineDotted", dasharray: "1.8 4.5", round: true }
   ];
   function DashStylePreview({ opt, width = 36 }) {
-    return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("svg", { "aria-hidden": "true", height: 14, viewBox: `0 0 ${width} 14`, width, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("svg", { "aria-hidden": "true", height: 14, viewBox: `0 0 ${width} 14`, width, children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
       "line",
       {
         stroke: "currentColor",
@@ -19750,11 +20490,11 @@
     ) });
   }
   function HeadStylePreview({ value, flip, width = 28 }) {
-    return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: flip ? "sb-icon-flipped" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("svg", { "aria-hidden": "true", height: 14, viewBox: `0 0 ${width} 14`, width, children: [
-      value === "none" && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 2, y1: 7, y2: 7 }),
-      value === "arrow" && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 3, y1: 7, y2: 7 }),
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: flip ? "sb-icon-flipped" : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("svg", { "aria-hidden": "true", height: 14, viewBox: `0 0 ${width} 14`, width, children: [
+      value === "none" && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 2, y1: 7, y2: 7 }),
+      value === "arrow" && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(import_jsx_runtime17.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 3, y1: 7, y2: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
           "polyline",
           {
             fill: "none",
@@ -19766,13 +20506,13 @@
           }
         )
       ] }),
-      value === "dot" && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 7, y1: 7, y2: 7 }),
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("circle", { cx: width - 5, cy: 7, fill: "currentColor", r: 2.8 })
+      value === "dot" && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(import_jsx_runtime17.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 7, y1: 7, y2: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("circle", { cx: width - 5, cy: 7, fill: "currentColor", r: 2.8 })
       ] }),
-      value === "diamond" && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 9, y1: 7, y2: 7 }),
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("polygon", { fill: "currentColor", points: `${width - 5.5},3.2 ${width - 1.5},7 ${width - 5.5},10.8 ${width - 9.5},7` })
+      value === "diamond" && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(import_jsx_runtime17.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("line", { stroke: "currentColor", strokeWidth: 1.7, x1: 2, x2: width - 9, y1: 7, y2: 7 }),
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("polygon", { fill: "currentColor", points: `${width - 5.5},3.2 ${width - 1.5},7 ${width - 5.5},10.8 ${width - 9.5},7` })
       ] })
     ] }) });
   }
@@ -19785,6 +20525,7 @@
     eraserSize,
     fontSize,
     textStyle,
+    textBackground,
     lineStartHead,
     lineEndHead,
     lineDashStyle,
@@ -19798,6 +20539,7 @@
     onChangeEraserSize,
     onChangeFontSize,
     onChangeTextStyle,
+    onChangeTextBackground,
     onUpdateSelected,
     onAlign,
     onAutoArrange,
@@ -19806,14 +20548,14 @@
     croppingId,
     locale
   }) {
-    const barRef = (0, import_react11.useRef)(null);
-    const [dragOffset, setDragOffset] = (0, import_react11.useState)({ x: 0, y: 0 });
-    const [openMenu, setOpenMenu] = (0, import_react11.useState)(null);
-    const [fontSizeDraft, setFontSizeDraft] = (0, import_react11.useState)(String(fontSize));
-    const [fontSizeFocused, setFontSizeFocused] = (0, import_react11.useState)(false);
-    const [frameSizeDraft, setFrameSizeDraft] = (0, import_react11.useState)("13");
-    const [frameSizeFocused, setFrameSizeFocused] = (0, import_react11.useState)(false);
-    (0, import_react11.useEffect)(() => {
+    const barRef = (0, import_react14.useRef)(null);
+    const [dragOffset, setDragOffset] = (0, import_react14.useState)({ x: 0, y: 0 });
+    const [openMenu, setOpenMenu] = (0, import_react14.useState)(null);
+    const [fontSizeDraft, setFontSizeDraft] = (0, import_react14.useState)(String(fontSize));
+    const [fontSizeFocused, setFontSizeFocused] = (0, import_react14.useState)(false);
+    const [frameSizeDraft, setFrameSizeDraft] = (0, import_react14.useState)("13");
+    const [frameSizeFocused, setFrameSizeFocused] = (0, import_react14.useState)(false);
+    (0, import_react14.useEffect)(() => {
       if (!openMenu) return;
       const onOutsideDown = (ev) => {
         if (barRef.current && !barRef.current.contains(ev.target)) {
@@ -19823,7 +20565,7 @@
       window.addEventListener("mousedown", onOutsideDown);
       return () => window.removeEventListener("mousedown", onOutsideDown);
     }, [openMenu]);
-    (0, import_react11.useEffect)(() => {
+    (0, import_react14.useEffect)(() => {
       const maxOffsetX = Math.max(80, stageSize.width / 2 - 180);
       const maxUp = Math.max(40, stageSize.height - 72);
       setDragOffset((prev) => ({
@@ -19837,6 +20579,9 @@
     const stickySelection = selectedItems.length > 0 && selectedItems.every((it) => it.kind === "sticky") ? first : null;
     const singleSticky = selectedItems.length === 1 && first?.kind === "sticky" ? first : null;
     const singleText = selectedItems.length === 1 && first?.kind === "text" ? first : null;
+    const selectedTextItems = selectedItems.filter((it) => it.kind === "text");
+    const editableSelectedTextItems = selectedTextItems.filter((item) => !item.locked);
+    const displayedBackgroundItems = editableSelectedTextItems.length > 0 ? editableSelectedTextItems : selectedTextItems;
     const isTextContext = selectedItems.length === 0 && activeTool === "text" || selectedItems.length > 0 && selectedItems.every((it) => it.kind === "text");
     const activeTextStyle = singleText ? {
       fontWeight: singleText.fontWeight,
@@ -19855,8 +20600,21 @@
       strokeColor: first.strokeColor ?? "#000000",
       strokeWidth: first.strokeWidth ?? 0
     } : textStyle;
+    const activeTextBackground = displayedBackgroundItems[0] ? {
+      showBackground: displayedBackgroundItems[0].showBackground,
+      backgroundColor: displayedBackgroundItems[0].backgroundColor ?? "#ffffff"
+    } : textBackground ?? { showBackground: false, backgroundColor: "#ffffff" };
+    const hasAnySelectedTextBackground = displayedBackgroundItems.length > 0 ? displayedBackgroundItems.some((item) => item.showBackground) : activeTextBackground.showBackground;
+    const textBackgroundDisabled = selectedTextItems.length > 0 ? selectedTextItems.every((item) => item.locked) : !onChangeTextBackground;
+    const changeTextBackground = (patch) => {
+      if (selectedTextItems.length > 0) {
+        onUpdateSelected(patch, true);
+      } else {
+        onChangeTextBackground?.(patch);
+      }
+    };
     const activeFontSize = first && (first.kind === "sticky" || first.kind === "text") ? first.fontSize : fontSize;
-    (0, import_react11.useEffect)(() => {
+    (0, import_react14.useEffect)(() => {
       if (!fontSizeFocused) {
         setFontSizeDraft(String(activeFontSize));
       }
@@ -19869,7 +20627,7 @@
     const isFrameContext = selectedItems.length > 0 && selectedItems.every((it) => it.kind === "frame");
     const activeFrame = isFrameContext && first?.kind === "frame" ? first : null;
     const activeFrameTitleSize = activeFrame?.titleFontSize ?? 13;
-    (0, import_react11.useEffect)(() => {
+    (0, import_react14.useEffect)(() => {
       if (!frameSizeFocused) {
         setFrameSizeDraft(String(activeFrameTitleSize));
       }
@@ -19908,25 +20666,25 @@
       const activeOpt = HEAD_OPTIONS.find((o) => o.value === currentValue) ?? HEAD_OPTIONS[0];
       const isOpen = openMenu === menuKey;
       const triggerTitle = `${translate(locale, titleKey)} \xB7 ${translate(locale, activeOpt.labelKey)}`;
-      return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-dropdown", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-dropdown", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
           "button",
           {
             "aria-expanded": isOpen,
             "aria-haspopup": "listbox",
             "aria-label": triggerTitle,
             className: `sb-prop-dropdown-trigger${isOpen ? " is-open" : ""}`,
-            "data-tip": isOpen ? void 0 : triggerTitle,
+            "data-tip": isOpen ? "" : triggerTitle,
             onClick: () => setOpenMenu((cur) => cur === menuKey ? null : menuKey),
             title: triggerTitle,
             type: "button",
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(HeadStylePreview, { flip: flipIcon, value: activeOpt.value, width: 22 }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-dropdown-chevron", "aria-hidden": "true", children: "\u25BE" })
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(HeadStylePreview, { flip: flipIcon, value: activeOpt.value, width: 22 }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-dropdown-chevron", "aria-hidden": "true", children: "\u25BE" })
             ]
           }
         ),
-        isOpen && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-dropdown-menu sb-prop-dropdown-menu--visual", role: "listbox", children: HEAD_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+        isOpen && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "sb-prop-dropdown-menu sb-prop-dropdown-menu--visual", role: "listbox", children: HEAD_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
           "button",
           {
             "aria-label": translate(locale, opt.labelKey),
@@ -19939,13 +20697,13 @@
             role: "option",
             title: translate(locale, opt.labelKey),
             type: "button",
-            children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(HeadStylePreview, { flip: flipIcon, value: opt.value, width: 34 })
+            children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(HeadStylePreview, { flip: flipIcon, value: opt.value, width: 34 })
           },
           `${menuKey}-${opt.value}`
         )) })
       ] });
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
       "div",
       {
         className: "sb-propbar",
@@ -19955,8 +20713,8 @@
           transform: `translate(calc(-50% + ${dragOffset.x}px), ${dragOffset.y}px)`
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-propbar-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-propbar-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
               "button",
               {
                 "aria-label": translate(locale, "dragToolbarHint"),
@@ -19965,21 +20723,21 @@
                 onMouseDown: handleStartDrag,
                 title: translate(locale, "dragToolbarHint"),
                 type: "button",
-                children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "grip", size: 14 })
+                children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "grip", size: 14 })
               }
             ),
-            isEraserContext && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+            isEraserContext && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "span",
                 {
                   "aria-label": translate(locale, "eraserSize"),
                   className: "sb-prop-icon",
                   "data-tip": translate(locale, "eraserSize"),
                   title: translate(locale, "eraserSize"),
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "eraser", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "eraser", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "input",
                 {
                   "aria-label": translate(locale, "eraserSize"),
@@ -19991,12 +20749,12 @@
                   value: eraserSize
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("span", { className: "sb-prop-val", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("span", { className: "sb-prop-val", children: [
                 eraserSize,
                 "px"
               ] })
             ] }),
-            isLineContext && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
+            isLineContext && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
               renderHeadDropdown("start-head", currentStartHead, "lineStartHead", true, (val) => {
                 onChangeLineStartHead(val);
                 if (selectedLine) {
@@ -20014,25 +20772,25 @@
               const activeDash = DASH_OPTIONS.find((o) => o.value === currentDash) ?? DASH_OPTIONS[0];
               const isOpen = openMenu === "dash-style";
               const dashTriggerTitle = `${translate(locale, "lineDashStyle")} \xB7 ${translate(locale, activeDash.labelKey)}`;
-              return /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-group", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-dropdown", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+              return /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "sb-prop-group", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-dropdown", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
                   "button",
                   {
                     "aria-expanded": isOpen,
                     "aria-haspopup": "listbox",
                     "aria-label": dashTriggerTitle,
                     className: `sb-prop-dropdown-trigger${isOpen ? " is-open" : ""}`,
-                    "data-tip": isOpen ? void 0 : dashTriggerTitle,
+                    "data-tip": isOpen ? "" : dashTriggerTitle,
                     onClick: () => setOpenMenu((cur) => cur === "dash-style" ? null : "dash-style"),
                     title: dashTriggerTitle,
                     type: "button",
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(DashStylePreview, { opt: activeDash, width: 22 }),
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-dropdown-chevron", "aria-hidden": "true", children: "\u25BE" })
+                      /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(DashStylePreview, { opt: activeDash, width: 22 }),
+                      /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-dropdown-chevron", "aria-hidden": "true", children: "\u25BE" })
                     ]
                   }
                 ),
-                isOpen && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-dropdown-menu sb-prop-dropdown-menu--visual", role: "listbox", children: DASH_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                isOpen && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "sb-prop-dropdown-menu sb-prop-dropdown-menu--visual", role: "listbox", children: DASH_OPTIONS.map((opt) => /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "button",
                   {
                     "aria-label": translate(locale, opt.labelKey),
@@ -20048,7 +20806,7 @@
                     role: "option",
                     title: translate(locale, opt.labelKey),
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(DashStylePreview, { opt, width: 44 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(DashStylePreview, { opt, width: 44 })
                   },
                   `dash-${opt.value}`
                 )) })
@@ -20059,8 +20817,8 @@
               const isCustomColor = !PALETTE_SWATCHES.some(
                 (hex) => hex.toLowerCase() === activeColor.toLowerCase()
               );
-              return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-                PALETTE_SWATCHES.map((hex) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+                PALETTE_SWATCHES.map((hex) => /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "button",
                   {
                     "aria-label": hex,
@@ -20072,8 +20830,8 @@
                   },
                   hex
                 )),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { "aria-hidden": "true", className: "sb-color-sep" }),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "aria-hidden": "true", className: "sb-color-sep" }),
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
                   "label",
                   {
                     className: `sb-color-dot sb-custom-color-dot${isCustomColor ? " is-active" : ""}`,
@@ -20081,8 +20839,8 @@
                     style: isCustomColor ? { background: activeColor } : void 0,
                     title: translate(locale, "color"),
                     children: [
-                      !isCustomColor && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { "aria-hidden": "true", children: "+" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                      !isCustomColor && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "aria-hidden": "true", children: "+" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                         "input",
                         {
                           "aria-label": translate(locale, "color"),
@@ -20099,18 +20857,18 @@
             })(),
             showStrokeWidth && (() => {
               const activeStrokeW = first && (first.kind === "stroke" || first.kind === "shape" || first.kind === "connector") ? first.strokeWidth : strokeWidth;
-              return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "span",
                   {
                     "aria-label": translate(locale, "strokeWidth"),
                     className: "sb-prop-icon",
                     "data-tip": translate(locale, "strokeWidth"),
                     title: translate(locale, "strokeWidth"),
-                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "stroke-width", size: 14 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "stroke-width", size: 14 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "input",
                   {
                     "aria-label": translate(locale, "strokeWidth"),
@@ -20122,7 +20880,7 @@
                     value: activeStrokeW
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("span", { className: "sb-prop-val", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("span", { className: "sb-prop-val", children: [
                   activeStrokeW,
                   "px"
                 ] })
@@ -20131,18 +20889,18 @@
             (stickySelection || isTextContext) && (() => {
               const sliderMax = isTextContext ? 256 : 72;
               const inputMax = isTextContext ? 512 : 96;
-              return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "span",
                   {
                     "aria-label": translate(locale, "fontSize"),
                     className: "sb-prop-icon",
                     "data-tip": translate(locale, "fontSize"),
                     title: translate(locale, "fontSize"),
-                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "font-size", size: 14 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "font-size", size: 14 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "input",
                   {
                     "aria-label": translate(locale, "fontSize"),
@@ -20154,7 +20912,7 @@
                     value: Math.min(sliderMax, activeFontSize)
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "input",
                   {
                     "aria-label": translate(locale, "fontSize"),
@@ -20201,10 +20959,10 @@
                     value: fontSizeFocused ? fontSizeDraft : String(activeFontSize)
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-val", children: "px" })
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-val", children: "px" })
               ] });
             })(),
-            stickySelection && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-group", children: STICKY_THEMES.map((theme) => /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+            stickySelection && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "sb-prop-group", children: STICKY_THEMES.map((theme) => /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
               "button",
               {
                 "aria-label": theme,
@@ -20218,18 +20976,18 @@
             isRectOrEllipseContext && (!selectedItems.length || first?.kind === "shape") && (() => {
               const activeFill = first?.kind === "shape" ? first.fillColor : fillColor;
               const hasFill = activeFill !== "transparent";
-              return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "span",
                   {
                     "aria-label": translate(locale, "fillColor"),
                     className: "sb-prop-icon",
                     "data-tip": translate(locale, "fillColor"),
                     title: translate(locale, "fillColor"),
-                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "fill-color", size: 14 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "fill-color", size: 14 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "button",
                   {
                     className: `sb-icon-btn sb-icon-btn--sm${!hasFill ? " is-active" : ""}`,
@@ -20240,8 +20998,8 @@
                     children: "\u2205"
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { "aria-hidden": "true", className: "sb-color-sep" }),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "aria-hidden": "true", className: "sb-color-sep" }),
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
                   "label",
                   {
                     className: `sb-color-dot sb-custom-color-dot${hasFill ? " is-active" : ""}`,
@@ -20249,8 +21007,8 @@
                     style: hasFill ? { background: activeFill } : void 0,
                     title: translate(locale, "fillColor"),
                     children: [
-                      !hasFill && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { "aria-hidden": "true", children: "+" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                      !hasFill && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "aria-hidden": "true", children: "+" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                         "input",
                         {
                           "aria-label": translate(locale, "fillColor"),
@@ -20267,18 +21025,18 @@
             })(),
             (hasMedia && first && (first.kind === "image" || first.kind === "video") || isFrameContext) && first && (first.kind === "image" || first.kind === "video" || first.kind === "frame") && (() => {
               const activeOpacity = first.opacity ?? 1;
-              return /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              return /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "span",
                   {
                     "aria-label": translate(locale, "opacity"),
                     className: "sb-prop-icon",
                     "data-tip": translate(locale, "opacity"),
                     title: translate(locale, "opacity"),
-                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "opacity", size: 14 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "opacity", size: 14 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "input",
                   {
                     "aria-label": translate(locale, "opacity"),
@@ -20291,14 +21049,14 @@
                     value: activeOpacity
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("span", { className: "sb-prop-val", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("span", { className: "sb-prop-val", children: [
                   Math.round(activeOpacity * 100),
                   "%"
                 ] })
               ] });
             })(),
-            singleImage && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+            singleImage && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "flipH"),
@@ -20307,10 +21065,10 @@
                   onClick: () => onUpdateSelected({ flipX: !singleImage.flipX }, true),
                   title: translate(locale, "flipH"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "flip-h", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "flip-h", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "flipV"),
@@ -20319,10 +21077,10 @@
                   onClick: () => onUpdateSelected({ flipY: !singleImage.flipY }, true),
                   title: translate(locale, "flipV"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "flip-v", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "flip-v", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "cropImage"),
@@ -20331,10 +21089,10 @@
                   onClick: () => onToggleCrop(singleImage.id),
                   title: translate(locale, "cropImage"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "crop", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "crop", size: 14 })
                 }
               ),
-              singleImage.crop && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              singleImage.crop && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "resetCrop"),
@@ -20343,10 +21101,10 @@
                   onClick: () => onUpdateSelected({ crop: void 0 }, true),
                   title: translate(locale, "resetCrop"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "reset-ratio", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "reset-ratio", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "extractPalette"),
@@ -20355,25 +21113,25 @@
                   onClick: () => onExtractPalette(singleImage.id),
                   title: translate(locale, "extractPalette"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "palette", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "palette", size: 14 })
                 }
               )
             ] }),
-            selectedItems.length >= 2 && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignLeft"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignLeft"), onClick: () => onAlign("left"), title: translate(locale, "alignLeft"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-left", size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignCenter"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignCenter"), onClick: () => onAlign("center"), title: translate(locale, "alignCenter"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-center", size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignRight"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignRight"), onClick: () => onAlign("right"), title: translate(locale, "alignRight"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-right", size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignTop"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignTop"), onClick: () => onAlign("top"), title: translate(locale, "alignTop"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-top", size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignMiddle"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignMiddle"), onClick: () => onAlign("middle"), title: translate(locale, "alignMiddle"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-middle", size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "alignBottom"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignBottom"), onClick: () => onAlign("bottom"), title: translate(locale, "alignBottom"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "align-bottom", size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-sep" }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "autoArrangeGrid"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "autoArrangeGrid"), onClick: () => onAutoArrange("grid"), title: translate(locale, "autoArrangeGrid"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "grid-arrange", size: 14 }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("button", { "aria-label": translate(locale, "autoArrangeMasonry"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "autoArrangeMasonry"), onClick: () => onAutoArrange("masonry"), title: translate(locale, "autoArrangeMasonry"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "masonry", size: 14 }) })
+            selectedItems.length >= 2 && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "alignLeft"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignLeft"), onClick: () => onAlign("left"), title: translate(locale, "alignLeft"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "align-left", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "alignCenter"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignCenter"), onClick: () => onAlign("center"), title: translate(locale, "alignCenter"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "align-center", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "alignRight"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignRight"), onClick: () => onAlign("right"), title: translate(locale, "alignRight"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "align-right", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "alignTop"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignTop"), onClick: () => onAlign("top"), title: translate(locale, "alignTop"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "align-top", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "alignMiddle"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignMiddle"), onClick: () => onAlign("middle"), title: translate(locale, "alignMiddle"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "align-middle", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "alignBottom"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "alignBottom"), onClick: () => onAlign("bottom"), title: translate(locale, "alignBottom"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "align-bottom", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-sep" }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "autoArrangeGrid"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "autoArrangeGrid"), onClick: () => onAutoArrange("grid"), title: translate(locale, "autoArrangeGrid"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "grid-arrange", size: 14 }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("button", { "aria-label": translate(locale, "autoArrangeMasonry"), className: "sb-icon-btn sb-icon-btn--sm", "data-tip": translate(locale, "autoArrangeMasonry"), onClick: () => onAutoArrange("masonry"), title: translate(locale, "autoArrangeMasonry"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "masonry", size: 14 }) })
             ] })
           ] }),
-          isTextContext && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-propbar-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+          isTextContext && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-propbar-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
                 "select",
                 {
                   "aria-label": translate(locale, "fontFamily"),
@@ -20382,14 +21140,14 @@
                   title: translate(locale, "fontFamily"),
                   value: activeTextStyle.fontFamily,
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "sans", children: translate(locale, "fontSans") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "serif", children: translate(locale, "fontSerif") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "mono", children: translate(locale, "fontMono") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "display", children: translate(locale, "fontDisplay") })
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "sans", children: translate(locale, "fontSans") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "serif", children: translate(locale, "fontSerif") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "mono", children: translate(locale, "fontMono") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "display", children: translate(locale, "fontDisplay") })
                   ]
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "bold"),
@@ -20400,10 +21158,10 @@
                   }),
                   title: translate(locale, "bold"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "bold", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "bold", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "italic"),
@@ -20414,10 +21172,10 @@
                   }),
                   title: translate(locale, "italic"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "italic", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "italic", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "underline"),
@@ -20428,13 +21186,13 @@
                   }),
                   title: translate(locale, "underline"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "underline", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "underline", size: 14 })
                 }
               )
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-sep" }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-sep" }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "textLeft"),
@@ -20443,10 +21201,10 @@
                   onClick: () => onChangeTextStyle({ align: "left" }),
                   title: translate(locale, "textLeft"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "text-left", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "text-left", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "textCenter"),
@@ -20455,10 +21213,10 @@
                   onClick: () => onChangeTextStyle({ align: "center" }),
                   title: translate(locale, "textCenter"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "text-center", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "text-center", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "textRight"),
@@ -20467,23 +21225,23 @@
                   onClick: () => onChangeTextStyle({ align: "right" }),
                   title: translate(locale, "textRight"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "text-right", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "text-right", size: 14 })
                 }
               )
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-sep" }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-sep" }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "span",
                 {
                   "aria-label": translate(locale, "textStroke"),
                   className: "sb-prop-icon",
                   "data-tip": translate(locale, "textStroke"),
                   title: translate(locale, "textStroke"),
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "text-stroke", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "text-stroke", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
                 "label",
                 {
                   className: `sb-color-dot sb-custom-color-dot${activeTextStyle.strokeWidth > 0 ? " is-active" : ""}`,
@@ -20491,8 +21249,8 @@
                   style: activeTextStyle.strokeWidth > 0 ? { background: activeTextStyle.strokeColor } : void 0,
                   title: translate(locale, "textStrokeColor"),
                   children: [
-                    activeTextStyle.strokeWidth <= 0 && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { "aria-hidden": "true", children: "+" }),
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                    activeTextStyle.strokeWidth <= 0 && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "aria-hidden": "true", children: "+" }),
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                       "input",
                       {
                         "aria-label": translate(locale, "textStrokeColor"),
@@ -20508,7 +21266,7 @@
                   ]
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "input",
                 {
                   "aria-label": translate(locale, "textStrokeWidth"),
@@ -20528,11 +21286,11 @@
                   value: activeTextStyle.strokeWidth
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("span", { className: "sb-prop-val", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("span", { className: "sb-prop-val", children: [
                 activeTextStyle.strokeWidth,
                 "px"
               ] }),
-              activeTextStyle.strokeWidth > 0 && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              activeTextStyle.strokeWidth > 0 && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "clearTextStroke"),
@@ -20541,73 +21299,75 @@
                   onClick: () => onChangeTextStyle({ strokeWidth: 0 }),
                   title: translate(locale, "clearTextStroke"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "close", size: 12 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "close", size: 12 })
                 }
               )
             ] }),
-            singleText && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(import_jsx_runtime12.Fragment, { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-sep" }),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+            isTextContext && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(import_jsx_runtime17.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-sep" }),
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "span",
                   {
                     "aria-label": translate(locale, "showBg"),
                     className: "sb-prop-icon",
                     "data-tip": translate(locale, "showBg"),
                     title: translate(locale, "showBg"),
-                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "bg-color", size: 14 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "bg-color", size: 14 })
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+                /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
                   "label",
                   {
-                    className: `sb-color-dot sb-custom-color-dot${singleText.showBackground ? " is-active" : ""}`,
+                    className: `sb-color-dot sb-custom-color-dot${hasAnySelectedTextBackground ? " is-active" : ""}`,
                     "data-tip": translate(locale, "showBg"),
-                    style: singleText.showBackground ? { background: singleText.backgroundColor || "#ffffff" } : void 0,
+                    style: hasAnySelectedTextBackground ? { background: activeTextBackground.backgroundColor } : void 0,
                     title: translate(locale, "showBg"),
                     children: [
-                      !singleText.showBackground && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { "aria-hidden": "true", children: "+" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                      !hasAnySelectedTextBackground && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { "aria-hidden": "true", children: "+" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                         "input",
                         {
                           "aria-label": translate(locale, "showBg"),
                           className: "sb-color-native-input",
-                          onChange: (e) => onUpdateSelected({ showBackground: true, backgroundColor: e.target.value }, true),
+                          disabled: textBackgroundDisabled,
+                          onChange: (e) => changeTextBackground({ showBackground: true, backgroundColor: e.target.value }),
                           type: "color",
-                          value: singleText.backgroundColor || "#ffffff"
+                          value: activeTextBackground.backgroundColor
                         }
                       )
                     ]
                   }
                 ),
-                singleText.showBackground && /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                hasAnySelectedTextBackground && /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "button",
                   {
                     "aria-label": translate(locale, "clearBg"),
                     className: "sb-icon-btn sb-icon-btn--sm",
                     "data-tip": translate(locale, "clearBg"),
-                    onClick: () => onUpdateSelected({ showBackground: false, backgroundColor: void 0 }, true),
+                    disabled: textBackgroundDisabled,
+                    onClick: () => changeTextBackground({ showBackground: false }),
                     title: translate(locale, "clearBg"),
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "close", size: 12 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "close", size: 12 })
                   }
                 )
               ] })
             ] })
           ] }),
-          activeFrame && /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-propbar-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+          activeFrame && /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-propbar-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "span",
                 {
                   "aria-label": translate(locale, "fontSize"),
                   className: "sb-prop-icon",
                   "data-tip": translate(locale, "fontSize"),
                   title: translate(locale, "fontSize"),
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "font-size", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "font-size", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "input",
                 {
                   "aria-label": translate(locale, "fontSize"),
@@ -20620,7 +21380,7 @@
                   value: Math.min(96, activeFrameTitleSize)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "input",
                 {
                   "aria-label": translate(locale, "fontSize"),
@@ -20667,16 +21427,16 @@
                   value: frameSizeFocused ? frameSizeDraft : String(activeFrameTitleSize)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-val", children: "px" })
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-val", children: "px" })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-group", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "sb-prop-group", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
               "label",
               {
                 className: "sb-color-dot sb-custom-color-dot is-active",
                 "data-tip": translate(locale, "frameTitleColor"),
                 style: { background: activeFrame.titleColor || activeFrame.borderColor },
                 title: translate(locale, "frameTitleColor"),
-                children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+                children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                   "input",
                   {
                     "aria-label": translate(locale, "frameTitleColor"),
@@ -20688,9 +21448,9 @@
                 )
               }
             ) }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-sep" }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)("div", { className: "sb-prop-group", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-sep" }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)("div", { className: "sb-prop-group", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
                 "select",
                 {
                   "aria-label": translate(locale, "fontFamily"),
@@ -20699,14 +21459,14 @@
                   title: translate(locale, "fontFamily"),
                   value: activeFrame.titleFontFamily ?? "sans",
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "sans", children: translate(locale, "fontSans") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "serif", children: translate(locale, "fontSerif") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "mono", children: translate(locale, "fontMono") }),
-                    /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "display", children: translate(locale, "fontDisplay") })
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "sans", children: translate(locale, "fontSans") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "serif", children: translate(locale, "fontSerif") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "mono", children: translate(locale, "fontMono") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "display", children: translate(locale, "fontDisplay") })
                   ]
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "bold"),
@@ -20718,10 +21478,10 @@
                   ),
                   title: translate(locale, "bold"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "bold", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "bold", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "italic"),
@@ -20733,10 +21493,10 @@
                   ),
                   title: translate(locale, "italic"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "italic", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "italic", size: 14 })
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
                 "button",
                 {
                   "aria-label": translate(locale, "underline"),
@@ -20748,12 +21508,12 @@
                   ),
                   title: translate(locale, "underline"),
                   type: "button",
-                  children: /* @__PURE__ */ (0, import_jsx_runtime12.jsx)(SbIcon, { name: "underline", size: 14 })
+                  children: /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(SbIcon, { name: "underline", size: 14 })
                 }
               )
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("span", { className: "sb-prop-sep" }),
-            /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("div", { className: "sb-prop-group", children: /* @__PURE__ */ (0, import_jsx_runtime12.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("span", { className: "sb-prop-sep" }),
+            /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("div", { className: "sb-prop-group", children: /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(
               "select",
               {
                 "aria-label": translate(locale, "frameTitlePosition"),
@@ -20762,12 +21522,12 @@
                 title: translate(locale, "frameTitlePosition"),
                 value: activeFrame.titlePosition ?? "top-left",
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "top-left", children: translate(locale, "posTopLeft") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "top-center", children: translate(locale, "posTopCenter") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "top-right", children: translate(locale, "posTopRight") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "bottom-left", children: translate(locale, "posBottomLeft") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "bottom-center", children: translate(locale, "posBottomCenter") }),
-                  /* @__PURE__ */ (0, import_jsx_runtime12.jsx)("option", { value: "bottom-right", children: translate(locale, "posBottomRight") })
+                  /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "top-left", children: translate(locale, "posTopLeft") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "top-center", children: translate(locale, "posTopCenter") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "top-right", children: translate(locale, "posTopRight") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "bottom-left", children: translate(locale, "posBottomLeft") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "bottom-center", children: translate(locale, "posBottomCenter") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime17.jsx)("option", { value: "bottom-right", children: translate(locale, "posBottomRight") })
                 ]
               }
             ) })
@@ -20778,7 +21538,7 @@
   }
 
   // src/ui/components/Toolbar.tsx
-  var import_jsx_runtime13 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime18 = __toESM(require_jsx_runtime());
   var TOOL_GROUPS = [
     [
       { id: "select", icon: "select", labelKey: "toolSelect", shortcut: "V" },
@@ -20800,31 +21560,29 @@
     ]
   ];
   function Toolbar({ activeTool, onSelectTool, locale }) {
-    return /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
       "div",
       {
         "aria-label": "Tools",
         className: "sb-toolbar",
         onMouseDown: (e) => e.stopPropagation(),
         role: "toolbar",
-        children: TOOL_GROUPS.map((group, groupIndex) => /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("div", { className: "sb-tool-group", children: [
-          groupIndex > 0 && /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("div", { className: "sb-tool-divider" }),
+        children: TOOL_GROUPS.map((group, groupIndex) => /* @__PURE__ */ (0, import_jsx_runtime18.jsxs)("div", { className: "sb-tool-group", children: [
+          groupIndex > 0 && /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "sb-tool-divider" }),
           group.map((tool) => {
             const label = translate(locale, tool.labelKey);
-            const tip = `${label} (${tool.shortcut})`;
-            return /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(
               "button",
               {
                 "aria-label": label,
                 "aria-pressed": activeTool === tool.id,
                 className: `sb-tool-btn${activeTool === tool.id ? " is-active" : ""}`,
+                "data-hover-tip": label,
+                "data-hover-tip-shortcut": tool.shortcut,
                 "data-tool": tool.id,
                 onClick: () => onSelectTool(tool.id),
                 type: "button",
-                children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(SbIcon, { name: tool.icon, size: 16 }),
-                  /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { className: "sb-tool-tip", role: "presentation", children: tip })
-                ]
+                children: /* @__PURE__ */ (0, import_jsx_runtime18.jsx)(SbIcon, { name: tool.icon, size: 16 })
               },
               tool.id
             );
@@ -20835,7 +21593,7 @@
   }
 
   // src/ui/components/VectorLayer.tsx
-  var import_jsx_runtime14 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime19 = __toESM(require_jsx_runtime());
   function strokeToPath(points, linear) {
     if (points.length === 0) return "";
     if (points.length === 1) {
@@ -20882,7 +21640,7 @@
   function renderLineEndpoint(kind, fromX, fromY, tipX, tipY, color, strokeWidth) {
     if (kind === "none") return null;
     if (kind === "arrow") {
-      return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "polyline",
         {
           fill: "none",
@@ -20895,7 +21653,7 @@
       );
     }
     if (kind === "dot") {
-      return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "circle",
         {
           cx: tipX,
@@ -20905,7 +21663,7 @@
         }
       );
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
       "polygon",
       {
         fill: color,
@@ -20955,92 +21713,85 @@
       ...draftShape ? [draftShape] : [],
       ...draftConnector ? [draftConnector] : []
     ];
-    const renderBoxHandles = (b, targetItem, handles) => /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(import_jsx_runtime14.Fragment, { children: handles.map((h) => /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
-      "circle",
-      {
-        cx: h.x,
-        cy: h.y,
-        fill: "#ffffff",
-        onMouseDown: (e) => {
-          if (e.button !== 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          onStartVectorResize(e, targetItem, h.id);
-        },
-        r: boxHandleHalf,
-        stroke: "#3b82f6",
-        strokeWidth: 1.5 * invZoom,
-        style: { cursor: h.cursor }
-      },
-      h.id
-    )) });
-    const renderLineHandles = (item, x1, y1, x2, y2, midX, midY) => /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+    const renderBoxHandles = (b, targetItem, handles) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_jsx_runtime19.Fragment, { children: handles.map((h) => /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("g", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "circle",
         {
-          cx: x1,
-          cy: y1,
-          fill: "#3b82f6",
+          cx: h.x,
+          cy: h.y,
+          fill: "transparent",
+          pointerEvents: "all",
           onMouseDown: (e) => {
             if (e.button !== 0) return;
+            if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
             e.preventDefault();
             e.stopPropagation();
-            onStartLineHandleDrag(e, item, "start");
+            onStartVectorResize(e, targetItem, h.id);
           },
-          r: handleR,
-          stroke: "#ffffff",
-          strokeWidth: 1.5 * invZoom,
-          style: { cursor: "grab" }
+          r: 12 * invZoom,
+          style: { cursor: h.cursor }
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "circle",
         {
-          cx: midX,
-          cy: midY,
-          fill: "#3b82f6",
-          onDoubleClick: (e) => {
+          cx: h.x,
+          cy: h.y,
+          fill: "#ffffff",
+          pointerEvents: "none",
+          r: boxHandleHalf,
+          stroke: "#3b82f6",
+          strokeWidth: 1.5 * invZoom
+        }
+      )
+    ] }, h.id)) });
+    const renderLineHandles = (item, x1, y1, x2, y2, midX, midY) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(import_jsx_runtime19.Fragment, { children: [
+      { id: "start", x: x1, y: y1 },
+      { id: "mid", x: midX, y: midY },
+      { id: "end", x: x2, y: y2 }
+    ].map(({ id, x, y }) => /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("g", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
+        "circle",
+        {
+          cx: x,
+          cy: y,
+          fill: "transparent",
+          pointerEvents: "all",
+          onDoubleClick: id === "mid" ? (e) => {
             e.preventDefault();
             e.stopPropagation();
             onResetLineCurve(item);
-          },
+          } : void 0,
           onMouseDown: (e) => {
             if (e.button !== 0) return;
+            if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
             e.preventDefault();
             e.stopPropagation();
-            onStartLineHandleDrag(e, item, "mid");
+            onStartLineHandleDrag(e, item, id);
           },
-          r: handleR * 1.15,
-          stroke: "#ffffff",
-          strokeWidth: 1.5 * invZoom,
+          r: 12 * invZoom,
           style: { cursor: "grab" }
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "circle",
         {
-          cx: x2,
-          cy: y2,
+          cx: x,
+          cy: y,
           fill: "#3b82f6",
-          onMouseDown: (e) => {
-            if (e.button !== 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            onStartLineHandleDrag(e, item, "end");
-          },
-          r: handleR,
+          pointerEvents: "none",
+          r: id === "mid" ? handleR * 1.15 : handleR,
           stroke: "#ffffff",
-          strokeWidth: 1.5 * invZoom,
-          style: { cursor: "grab" }
+          strokeWidth: 1.5 * invZoom
         }
       )
-    ] });
-    return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)("svg", { className: "sb-vector-layer", overflow: "visible", children: [
+    ] }, id)) });
+    return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)("svg", { className: "sb-vector-layer", overflow: "visible", children: [
       renderable.map((item) => {
         const selected = selectedIds.has(item.id);
         if (item.kind === "stroke") {
           const d2 = strokeToPath(item.points, item.linear);
-          return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(
             "g",
             {
               className: "sb-vector-hit",
@@ -21048,7 +21799,7 @@
               onMouseDown: (e) => onPointerDownVector(e, item),
               style: { opacity: item.opacity },
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                   "path",
                   {
                     d: d2,
@@ -21059,7 +21810,7 @@
                     strokeWidth: Math.max(14, item.strokeWidth + 10)
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                   "path",
                   {
                     d: d2,
@@ -21073,8 +21824,8 @@
                 selected && (() => {
                   const sb = getItemBounds(item);
                   const selStroke = item.locked ? "var(--sb-secondary)" : "#3b82f6";
-                  return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(import_jsx_runtime19.Fragment, { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                       "path",
                       {
                         d: d2,
@@ -21084,7 +21835,7 @@
                         strokeWidth: 1.5 * invZoom
                       }
                     ),
-                    /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                    /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                       "rect",
                       {
                         fill: "none",
@@ -21121,14 +21872,14 @@
           const dashArray2 = resolveDashArray(item.lineStyle, item.dashed);
           const { startHead: startHead2, endHead: endHead2 } = resolveShapeLineEnds(item);
           const shapeClass = item.shape === "rect" ? "sb-vector-rect" : item.shape === "ellipse" ? "sb-vector-ellipse" : "sb-vector-line";
-          return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(
             "g",
             {
               className: `sb-vector-hit ${shapeClass}`,
               "data-node-id": item.id,
               onMouseDown: (e) => onPointerDownVector(e, item),
               children: [
-                item.shape === "rect" && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                item.shape === "rect" && /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                   "rect",
                   {
                     fill: item.fillColor,
@@ -21142,7 +21893,7 @@
                     y: b.minY
                   }
                 ),
-                item.shape === "ellipse" && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                item.shape === "ellipse" && /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                   "ellipse",
                   {
                     cx: b.minX + b.width / 2,
@@ -21164,8 +21915,8 @@
                   const endTangentY = cp2 ? cp2.y : y1;
                   const midX2 = cp2 ? 0.25 * x1 + 0.5 * cp2.x + 0.25 * x2 : (x1 + x2) / 2;
                   const midY2 = cp2 ? 0.25 * y1 + 0.5 * cp2.y + 0.25 * y2 : (y1 + y2) / 2;
-                  return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(import_jsx_runtime19.Fragment, { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                       "path",
                       {
                         d: d2,
@@ -21175,7 +21926,7 @@
                         strokeWidth: Math.max(14 * invZoom, item.strokeWidth + 10)
                       }
                     ),
-                    /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                    /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                       "path",
                       {
                         d: d2,
@@ -21188,7 +21939,7 @@
                     ),
                     renderLineEndpoint(startHead2, startTangentX, startTangentY, x1, y1, item.strokeColor, item.strokeWidth),
                     renderLineEndpoint(endHead2, endTangentX, endTangentY, x2, y2, item.strokeColor, item.strokeWidth),
-                    selected && item.locked && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                    selected && item.locked && /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                       "rect",
                       {
                         fill: "none",
@@ -21206,8 +21957,8 @@
                     selected && !item.locked && renderLineHandles(item, x1, y1, x2, y2, midX2, midY2)
                   ] });
                 })(),
-                selected && (item.shape === "rect" || item.shape === "ellipse") && /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+                selected && (item.shape === "rect" || item.shape === "ellipse") && /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(import_jsx_runtime19.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                     "rect",
                     {
                       fill: "none",
@@ -21252,14 +22003,14 @@
         const midX = cp ? 0.25 * p1.x + 0.5 * cp.x + 0.25 * p2.x : (p1.x + p2.x) / 2;
         const midY = cp ? 0.25 * p1.y + 0.5 * cp.y + 0.25 * p2.y : (p1.y + p2.y) / 2;
         const strokeCol = selected ? item.locked ? "var(--sb-secondary)" : "#3b82f6" : item.strokeColor;
-        return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
+        return /* @__PURE__ */ (0, import_jsx_runtime19.jsxs)(
           "g",
           {
             className: "sb-vector-hit sb-vector-line",
             "data-node-id": item.id,
             onMouseDown: (e) => onPointerDownVector(e, item),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                 "path",
                 {
                   d,
@@ -21268,7 +22019,7 @@
                   strokeWidth: Math.max(14 * invZoom, item.strokeWidth + 10)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
                 "path",
                 {
                   d,
@@ -21287,7 +22038,7 @@
           item.id
         );
       }),
-      snapGuides.map((guide, index) => /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      snapGuides.map((guide, index) => /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "line",
         {
           stroke: "#ef4444",
@@ -21300,7 +22051,7 @@
         },
         `${guide.axis}-${index}`
       )),
-      draftFrame && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      draftFrame && /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "rect",
         {
           fill: "rgba(59, 130, 246, 0.14)",
@@ -21314,7 +22065,7 @@
           y: draftFrame.minY
         }
       ),
-      draftPolylineGuide && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      draftPolylineGuide && /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "line",
         {
           opacity: Math.min(0.6, draftPolylineGuide.opacity * 0.6),
@@ -21329,7 +22080,7 @@
           y2: draftPolylineGuide.to[1]
         }
       ),
-      marqueeBounds && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+      marqueeBounds && /* @__PURE__ */ (0, import_jsx_runtime19.jsx)(
         "rect",
         {
           fill: "rgba(59, 130, 246, 0.12)",
@@ -21345,8 +22096,14 @@
   }
 
   // src/ui/App.tsx
-  var import_jsx_runtime15 = __toESM(require_jsx_runtime());
+  var import_jsx_runtime20 = __toESM(require_jsx_runtime());
   var IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+  var MAX_SAFE_EMBEDDED_RPC_BYTES = 20 * 1024 * 1024;
+  var MAX_PLUGIN_JSON_RPC_BYTES = 30 * 1024 * 1024;
+  var MAX_EXTERNAL_PASTE_FILES = 500;
+  function getJsonUtf8ByteSize(value) {
+    return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  }
   var TOOL_SHORTCUT_BY_CODE = {
     KeyV: "select",
     KeyP: "pen",
@@ -21399,6 +22156,20 @@
     }
     return result;
   }
+  function embeddedBase64ByteLength(value) {
+    if (!value) return 0;
+    const base64 = value.replace(/=+$/, "");
+    return Math.floor(base64.length * 3 / 4);
+  }
+  function pendingEmbeddedByteSize(blobs, items) {
+    const referencedIds = new Set(items.flatMap(
+      (item) => (item.kind === "image" || item.kind === "video" || item.kind === "audio") && item.source.kind === "embedded" ? [item.source.attachmentId] : []
+    ));
+    return Object.values(blobs).reduce(
+      (total, entry) => entry.isNew && referencedIds.has(entry.attachmentId) && Number.isFinite(entry.byteSize) ? total + Math.max(0, entry.byteSize) : total,
+      0
+    );
+  }
   function nextZ(items) {
     let max = 0;
     for (const it of items) {
@@ -21447,41 +22218,63 @@
     if (keys.length === 0) return false;
     return keys.every((k) => k === "naturalWidth" || k === "naturalHeight" || k === "durationMs" || k === "w" || k === "h");
   }
+  function importSkipReasonLabel(locale, reason) {
+    switch (reason) {
+      case "paste-limit":
+        return translate(locale, "importReasonLimit");
+      case "unsupported-format":
+        return translate(locale, "importReasonUnsupported");
+      case "not-a-file":
+        return translate(locale, "importReasonNotFile");
+      case "empty-file":
+        return translate(locale, "importReasonEmpty");
+      case "unreadable-file":
+        return translate(locale, "importReasonUnreadable");
+      case "embedded-image-too-large":
+      case "embedded-video-too-large":
+      case "embedded-audio-too-large":
+      case "embedded-transfer-too-large-for-memory":
+        return translate(locale, "importReasonTooLarge");
+      case "embedded-paste-budget-exceeded":
+        return translate(locale, "importReasonAggregate");
+      default:
+        return reason;
+    }
+  }
   function App() {
-    const [mountInfo, setMountInfo] = (0, import_react12.useState)(null);
-    const [locale, setLocale] = (0, import_react12.useState)(() => resolveLocale());
-    const [theme, setTheme] = (0, import_react12.useState)("dark");
-    const [boards, setBoards] = (0, import_react12.useState)([]);
-    const [folders, setFolders] = (0, import_react12.useState)([]);
-    const [sidebarOpen, setSidebarOpen] = (0, import_react12.useState)(true);
-    const [libraryDrawerOpen, setLibraryDrawerOpen] = (0, import_react12.useState)(false);
-    const [exportModalOpen, setExportModalOpen] = (0, import_react12.useState)(false);
-    const [settings, setSettings] = (0, import_react12.useState)({
+    const [mountInfo, setMountInfo] = (0, import_react15.useState)(null);
+    const [locale, setLocale] = (0, import_react15.useState)(() => resolveLocale());
+    const [theme, setTheme] = (0, import_react15.useState)("dark");
+    const [boards, setBoards] = (0, import_react15.useState)([]);
+    const [folders, setFolders] = (0, import_react15.useState)([]);
+    const [sidebarOpen, setSidebarOpen] = (0, import_react15.useState)(true);
+    const [libraryDrawerOpen, setLibraryDrawerOpen] = (0, import_react15.useState)(false);
+    const [settings, setSettings] = (0, import_react15.useState)({
       showGrid: true,
       snapToGuides: true,
-      autoSaveIntervalMs: 0,
+      autoSaveOnEdit: false,
       pasteExternalAsLibraryAsset: false
     });
-    const [activeBoardAsset, setActiveBoardAsset] = (0, import_react12.useState)(null);
-    const [boardDoc, setBoardDoc] = (0, import_react12.useState)(null);
-    const [revisionId, setRevisionId] = (0, import_react12.useState)("");
-    const [history, setHistory] = (0, import_react12.useState)(() => createHistory([]));
-    const [viewport, setViewport] = (0, import_react12.useState)({ x: 0, y: 0, zoom: 1 });
-    const [linkedAssets, setLinkedAssets] = (0, import_react12.useState)({});
-    const [embeddedBlobs, setEmbeddedBlobs] = (0, import_react12.useState)({});
-    const [loadingBoard, setLoadingBoard] = (0, import_react12.useState)(false);
-    const [saveState, setSaveState] = (0, import_react12.useState)("saved");
-    const [importingEmbeddedId, setImportingEmbeddedId] = (0, import_react12.useState)(null);
-    const [activeTool, setActiveTool] = (0, import_react12.useState)("select");
-    const [spaceHeld, setSpaceHeld] = (0, import_react12.useState)(false);
-    const [selectedIds, setSelectedIds] = (0, import_react12.useState)(() => /* @__PURE__ */ new Set());
-    const [croppingId, setCroppingId] = (0, import_react12.useState)(null);
-    const [strokeColor, setStrokeColor] = (0, import_react12.useState)("#3B82F6");
-    const [fillColor, setFillColor] = (0, import_react12.useState)("transparent");
-    const [strokeWidth, setStrokeWidth] = (0, import_react12.useState)(3);
-    const [eraserSize, setEraserSize] = (0, import_react12.useState)(20);
-    const [fontSize, setFontSize] = (0, import_react12.useState)(16);
-    const [textStyle, setTextStyle] = (0, import_react12.useState)({
+    const [activeBoardAsset, setActiveBoardAsset] = (0, import_react15.useState)(null);
+    const [boardDoc, setBoardDoc] = (0, import_react15.useState)(null);
+    const [revisionId, setRevisionId] = (0, import_react15.useState)("");
+    const [history, setHistory] = (0, import_react15.useState)(() => createHistory([]));
+    const [viewport, setViewport] = (0, import_react15.useState)({ x: 0, y: 0, zoom: 1 });
+    const [linkedAssets, setLinkedAssets] = (0, import_react15.useState)({});
+    const [embeddedBlobs, setEmbeddedBlobs] = (0, import_react15.useState)({});
+    const [loadingBoard, setLoadingBoard] = (0, import_react15.useState)(false);
+    const [saveState, setSaveState] = (0, import_react15.useState)("saved");
+    const [importingEmbeddedId, setImportingEmbeddedId] = (0, import_react15.useState)(null);
+    const [activeTool, setActiveTool] = (0, import_react15.useState)("select");
+    const [spaceHeld, setSpaceHeld] = (0, import_react15.useState)(false);
+    const [selectedIds, setSelectedIds] = (0, import_react15.useState)(() => /* @__PURE__ */ new Set());
+    const [croppingId, setCroppingId] = (0, import_react15.useState)(null);
+    const [strokeColor, setStrokeColor] = (0, import_react15.useState)("#3B82F6");
+    const [fillColor, setFillColor] = (0, import_react15.useState)("transparent");
+    const [strokeWidth, setStrokeWidth] = (0, import_react15.useState)(3);
+    const [eraserSize, setEraserSize] = (0, import_react15.useState)(20);
+    const [fontSize, setFontSize] = (0, import_react15.useState)(16);
+    const [textStyle, setTextStyle] = (0, import_react15.useState)({
       fontWeight: "normal",
       fontStyle: "normal",
       textDecoration: "none",
@@ -21490,20 +22283,28 @@
       strokeColor: "#000000",
       strokeWidth: 0
     });
-    const [editingNodeId, setEditingNodeId] = (0, import_react12.useState)(null);
-    const [lineStartHead, setLineStartHead] = (0, import_react12.useState)("none");
-    const [lineEndHead, setLineEndHead] = (0, import_react12.useState)("none");
-    const [lineDashStyle, setLineDashStyle] = (0, import_react12.useState)("solid");
-    const [commandPaletteOpen, setCommandPaletteOpen] = (0, import_react12.useState)(false);
-    const [hideUi, setHideUi] = (0, import_react12.useState)(false);
-    const [contextMenu, setContextMenu] = (0, import_react12.useState)(null);
-    const [showMinimap, setShowMinimap] = (0, import_react12.useState)(true);
-    const [snapEnabled, setSnapEnabled] = (0, import_react12.useState)(true);
-    const [pendingBoardSwitch, setPendingBoardSwitch] = (0, import_react12.useState)(null);
-    const [shiftHeld, setShiftHeld] = (0, import_react12.useState)(false);
-    const [hoverWorldPos, setHoverWorldPos] = (0, import_react12.useState)(null);
-    const [dragPreview, setDragPreview] = (0, import_react12.useState)(null);
-    const selectTool = (0, import_react12.useCallback)((tool) => {
+    const [textBackground, setTextBackground] = (0, import_react15.useState)({ showBackground: false, backgroundColor: "#ffffff" });
+    const [editingNodeId, setEditingNodeId] = (0, import_react15.useState)(null);
+    const [lineStartHead, setLineStartHead] = (0, import_react15.useState)("none");
+    const [lineEndHead, setLineEndHead] = (0, import_react15.useState)("none");
+    const [lineDashStyle, setLineDashStyle] = (0, import_react15.useState)("solid");
+    const [commandPaletteOpen, setCommandPaletteOpen] = (0, import_react15.useState)(false);
+    const [hideUi, setHideUi] = (0, import_react15.useState)(false);
+    const [contextMenu, setContextMenu] = (0, import_react15.useState)(null);
+    const [showMinimap, setShowMinimap] = (0, import_react15.useState)(true);
+    const [collapsedFrameIds, setCollapsedFrameIds] = (0, import_react15.useState)(() => /* @__PURE__ */ new Set());
+    const [boardSearchOpen, setBoardSearchOpen] = (0, import_react15.useState)(false);
+    const [boardSearchMetadata, setBoardSearchMetadata] = (0, import_react15.useState)({});
+    const [undoToast, setUndoToast] = (0, import_react15.useState)(null);
+    const [dynamicMediaPaused, setDynamicMediaPaused] = (0, import_react15.useState)(false);
+    const [resumeDynamicVideoIds, setResumeDynamicVideoIds] = (0, import_react15.useState)(() => /* @__PURE__ */ new Set());
+    const [snapEnabled, setSnapEnabled] = (0, import_react15.useState)(true);
+    const [pendingBoardSwitch, setPendingBoardSwitch] = (0, import_react15.useState)(null);
+    const [shiftHeld, setShiftHeld] = (0, import_react15.useState)(false);
+    const [altHeld, setAltHeld] = (0, import_react15.useState)(false);
+    const [hoverWorldPos, setHoverWorldPos] = (0, import_react15.useState)(null);
+    const [dragPreview, setDragPreview] = (0, import_react15.useState)(null);
+    const selectTool = (0, import_react15.useCallback)((tool) => {
       const active = document.activeElement;
       if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.closest(".sb-node")) {
         active.blur();
@@ -21517,64 +22318,90 @@
       }
     }, []);
     const isDrawingTool = activeTool !== "select" && activeTool !== "hand";
-    const [toastMessage, setToastMessage] = (0, import_react12.useState)(null);
-    const [draftStroke, setDraftStroke] = (0, import_react12.useState)(null);
-    const [draftShape, setDraftShape] = (0, import_react12.useState)(null);
-    const [draftConnector, setDraftConnector] = (0, import_react12.useState)(null);
-    const [draftFrame, setDraftFrame] = (0, import_react12.useState)(null);
-    const [marqueeBounds, setMarqueeBounds] = (0, import_react12.useState)(null);
-    const [snapGuides, setSnapGuides] = (0, import_react12.useState)([]);
-    const stageRef = (0, import_react12.useRef)(null);
-    const [stageSize, setStageSize] = (0, import_react12.useState)({ width: 960, height: 640 });
-    const imageElsRef = (0, import_react12.useRef)(/* @__PURE__ */ new Map());
-    const videoElsRef = (0, import_react12.useRef)(/* @__PURE__ */ new Map());
-    const embeddedBlobsRef = (0, import_react12.useRef)(embeddedBlobs);
+    const [toastMessage, setToastMessage] = (0, import_react15.useState)(null);
+    const [draftStroke, setDraftStroke] = (0, import_react15.useState)(null);
+    const [draftShape, setDraftShape] = (0, import_react15.useState)(null);
+    const [draftConnector, setDraftConnector] = (0, import_react15.useState)(null);
+    const [draftFrame, setDraftFrame] = (0, import_react15.useState)(null);
+    const [marqueeBounds, setMarqueeBounds] = (0, import_react15.useState)(null);
+    const [snapGuides, setSnapGuides] = (0, import_react15.useState)([]);
+    const stageRef = (0, import_react15.useRef)(null);
+    const [stageSize, setStageSize] = (0, import_react15.useState)({ width: 960, height: 640 });
+    const imageElsRef = (0, import_react15.useRef)(/* @__PURE__ */ new Map());
+    const videoElsRef = (0, import_react15.useRef)(/* @__PURE__ */ new Map());
+    const embeddedBlobsRef = (0, import_react15.useRef)(embeddedBlobs);
     embeddedBlobsRef.current = embeddedBlobs;
     const items = history.present;
-    const itemsRef = (0, import_react12.useRef)(items);
+    const itemsRef = (0, import_react15.useRef)(items);
     itemsRef.current = items;
-    const viewportRef = (0, import_react12.useRef)(viewport);
+    const visibleItemsRef = (0, import_react15.useRef)(items);
+    const viewportRef = (0, import_react15.useRef)(viewport);
     viewportRef.current = viewport;
-    const boardDocRef = (0, import_react12.useRef)(boardDoc);
+    const boardDocRef = (0, import_react15.useRef)(boardDoc);
     boardDocRef.current = boardDoc;
-    const activeBoardRef = (0, import_react12.useRef)(activeBoardAsset);
+    const activeBoardRef = (0, import_react15.useRef)(activeBoardAsset);
     activeBoardRef.current = activeBoardAsset;
-    const revisionRef = (0, import_react12.useRef)(revisionId);
+    const revisionRef = (0, import_react15.useRef)(revisionId);
     revisionRef.current = revisionId;
-    const localeRef = (0, import_react12.useRef)(locale);
+    const localeRef = (0, import_react15.useRef)(locale);
     localeRef.current = locale;
-    const editingNodeIdRef = (0, import_react12.useRef)(editingNodeId);
+    const editingNodeIdRef = (0, import_react15.useRef)(editingNodeId);
     editingNodeIdRef.current = editingNodeId;
-    const beginEditNodeRef = (0, import_react12.useRef)(() => {
+    const beginEditNodeRef = (0, import_react15.useRef)(() => {
     });
-    const saveStateRef = (0, import_react12.useRef)(saveState);
+    const saveStateRef = (0, import_react15.useRef)(saveState);
     saveStateRef.current = saveState;
-    const editVersionRef = (0, import_react12.useRef)(0);
-    const editBaseItemsRef = (0, import_react12.useRef)(null);
-    const draftTextIdRef = (0, import_react12.useRef)(null);
-    const mountViewTypeRef = (0, import_react12.useRef)(void 0);
-    const savingInFlightRef = (0, import_react12.useRef)(null);
-    const internalClipboardRef = (0, import_react12.useRef)(null);
-    const pointerStagePosRef = (0, import_react12.useRef)(null);
-    const lastBrushAnchorRef = (0, import_react12.useRef)(null);
-    const draggingLibraryAssetRef = (0, import_react12.useRef)(null);
-    const activeShapeDrawingRef = (0, import_react12.useRef)(false);
-    const resolvePasteWorld = (0, import_react12.useCallback)(() => {
+    const editVersionRef = (0, import_react15.useRef)(0);
+    const editBaseItemsRef = (0, import_react15.useRef)(null);
+    const draftTextIdRef = (0, import_react15.useRef)(null);
+    const mountViewTypeRef = (0, import_react15.useRef)(void 0);
+    const savingInFlightRef = (0, import_react15.useRef)(null);
+    const internalClipboardRef = (0, import_react15.useRef)(null);
+    const pointerStagePosRef = (0, import_react15.useRef)(null);
+    const lastBrushAnchorRef = (0, import_react15.useRef)(null);
+    const draggingLibraryAssetRef = (0, import_react15.useRef)(null);
+    const activeShapeDrawingRef = (0, import_react15.useRef)(false);
+    const resolvePasteWorld = (0, import_react15.useCallback)(() => {
       const pos = pointerStagePosRef.current;
       if (pos) {
         return screenToWorld(viewportRef.current, pos.x, pos.y);
       }
       return screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
     }, [stageSize.height, stageSize.width]);
-    const showToast = (0, import_react12.useCallback)((msg) => {
+    const showToast = (0, import_react15.useCallback)((msg) => {
       setToastMessage(msg);
     }, []);
-    (0, import_react12.useEffect)(() => {
+    const showActionUndo = (0, import_react15.useCallback)((messageKey, affectedItems) => {
+      if (affectedItems.length === 0) return;
+      const zoom = Math.max(0.1, viewportRef.current.zoom);
+      const worldViewport = {
+        minX: -viewportRef.current.x / zoom,
+        minY: -viewportRef.current.y / zoom,
+        maxX: (-viewportRef.current.x + stageSize.width) / zoom,
+        maxY: (-viewportRef.current.y + stageSize.height) / zoom,
+        width: stageSize.width / zoom,
+        height: stageSize.height / zoom
+      };
+      const currentItems = itemsRef.current;
+      const outsideViewportCount = affectedItems.filter((item) => {
+        if (!isBoardItemVisible(item, collapsedFrameIds, currentItems)) return false;
+        const displayItem = item.kind === "frame" && collapsedFrameIds.has(item.id) ? { ...item, h: getFrameDisplayHeight(item, true) } : item;
+        return !rectsIntersect(worldViewport, getItemBounds(displayItem));
+      }).length;
+      setUndoToast({
+        actionKey: crypto.randomUUID(),
+        affectedCount: affectedItems.length,
+        outsideViewportCount,
+        messageKey,
+        editVersion: editVersionRef.current
+      });
+    }, [collapsedFrameIds, stageSize.height, stageSize.width]);
+    (0, import_react15.useEffect)(() => {
       if (!toastMessage) return;
       const t = window.setTimeout(() => setToastMessage(null), 2600);
       return () => window.clearTimeout(t);
     }, [toastMessage]);
-    (0, import_react12.useEffect)(() => {
+    (0, import_react15.useEffect)(() => {
       const el = stageRef.current;
       if (!el || typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver((entries) => {
@@ -21584,23 +22411,29 @@
       ro.observe(el);
       return () => ro.disconnect();
     }, [boardDoc]);
-    const registerImageEl = (0, import_react12.useCallback)((id, el) => {
+    const registerImageEl = (0, import_react15.useCallback)((id, el) => {
       if (el) imageElsRef.current.set(id, el);
       else imageElsRef.current.delete(id);
     }, []);
-    const registerVideoEl = (0, import_react12.useCallback)((id, el) => {
+    const registerVideoEl = (0, import_react15.useCallback)((id, el) => {
       if (el) videoElsRef.current.set(id, el);
       else videoElsRef.current.delete(id);
     }, []);
-    const revokeAllBlobs = (0, import_react12.useCallback)((blobs) => {
+    const revokeAllBlobs = (0, import_react15.useCallback)((blobs) => {
       for (const entry of Object.values(blobs)) {
         URL.revokeObjectURL(entry.blobUrl);
       }
     }, []);
-    const openBoard = (0, import_react12.useCallback)(async (assetId) => {
+    const openBoard = (0, import_react15.useCallback)(async (assetId) => {
       setLoadingBoard(true);
       setSelectedIds(/* @__PURE__ */ new Set());
       setCroppingId(null);
+      setCollapsedFrameIds(/* @__PURE__ */ new Set());
+      setBoardSearchOpen(false);
+      setBoardSearchMetadata({});
+      setUndoToast(null);
+      setDynamicMediaPaused(false);
+      setResumeDynamicVideoIds(/* @__PURE__ */ new Set());
       lastBrushAnchorRef.current = null;
       try {
         const res = await hostBridge.invokeCommand("board.load", { assetId });
@@ -21668,7 +22501,7 @@
         setLoadingBoard(false);
       }
     }, [revokeAllBlobs, showToast]);
-    const requestOpenBoard = (0, import_react12.useCallback)((assetId) => {
+    const requestOpenBoard = (0, import_react15.useCallback)((assetId) => {
       const current = activeBoardRef.current;
       if (current && current.assetId !== assetId && (saveStateRef.current === "dirty" || saveStateRef.current === "error")) {
         setPendingBoardSwitch(assetId);
@@ -21676,13 +22509,13 @@
       }
       void openBoard(assetId);
     }, [openBoard]);
-    const refreshBoardsList = (0, import_react12.useCallback)(async () => {
+    const refreshBoardsList = (0, import_react15.useCallback)(async () => {
       const res = await hostBridge.invokeCommand("board.list");
       setBoards(res.boards);
       setFolders(res.folders);
       return res;
     }, []);
-    (0, import_react12.useEffect)(() => {
+    (0, import_react15.useEffect)(() => {
       hostBridge.init();
       const unsubTheme = hostBridge.onThemeChanged((nextTheme) => setTheme(nextTheme));
       const unsubState = hostBridge.onStateChanged((state) => {
@@ -21691,6 +22524,12 @@
           void openBoard(state.assetId);
         }
       });
+      const refreshSettings = () => {
+        void hostBridge.invokeCommand("board.get-settings").then((s) => {
+          setSettings(s);
+          setSnapEnabled(s.snapToGuides);
+        }).catch(() => void 0);
+      };
       const unsubMount = hostBridge.onMounted((info) => {
         mountViewTypeRef.current = info.viewType;
         setMountInfo(info);
@@ -21698,10 +22537,7 @@
         if (info.viewType === "format-viewer") {
           setSidebarOpen(false);
         }
-        void hostBridge.invokeCommand("board.get-settings").then((s) => {
-          setSettings(s);
-          setSnapEnabled(s.snapToGuides);
-        }).catch(() => void 0);
+        refreshSettings();
         if (info.viewType === "format-viewer" && info.state?.assetId) {
           void hostBridge.invokeCommand("board.list-folders").then((r) => setFolders(r.folders)).catch(() => void 0);
           void openBoard(info.state.assetId);
@@ -21713,23 +22549,35 @@
           });
         }
       });
+      const onWindowFocus = () => refreshSettings();
+      window.addEventListener("focus", onWindowFocus);
       return () => {
+        window.removeEventListener("focus", onWindowFocus);
         unsubTheme();
         unsubState();
         unsubMount();
         revokeAllBlobs(embeddedBlobsRef.current);
       };
     }, [openBoard, refreshBoardsList, revokeAllBlobs]);
-    const commitItems = (0, import_react12.useCallback)((nextItems, recordUndo = true, markDirty = true) => {
+    const commitItems = (0, import_react15.useCallback)((nextItems, recordUndo = true, markDirty = true) => {
       itemsRef.current = nextItems;
       setHistory((prev) => recordUndo ? pushHistory(prev, nextItems) : { ...prev, present: nextItems });
+      if (recordUndo || markDirty) setUndoToast(null);
       if (markDirty) {
         editVersionRef.current += 1;
         setSaveState("dirty");
       }
     }, []);
-    const beginEditNode = (0, import_react12.useCallback)((nodeId) => {
+    const commitAutoArrange = (0, import_react15.useCallback)((nextItems) => {
+      const currentItems = itemsRef.current;
+      const affected = nextItems.filter((item, index) => item !== currentItems[index]);
+      if (affected.length === 0) return;
+      commitItems(nextItems, true);
+      showActionUndo("undoArrangeMessage", affected);
+    }, [commitItems, showActionUndo]);
+    const beginEditNode = (0, import_react15.useCallback)((nodeId) => {
       if (nodeId) {
+        setUndoToast(null);
         if (editingNodeIdRef.current !== nodeId) {
           editBaseItemsRef.current = itemsRef.current;
         }
@@ -21759,7 +22607,7 @@
       setEditingNodeId(nodeId);
     }, [commitItems]);
     beginEditNodeRef.current = beginEditNode;
-    const updateItem = (0, import_react12.useCallback)((id, patch, recordUndo = true) => {
+    const updateItem = (0, import_react15.useCallback)((id, patch, recordUndo = true) => {
       if (recordUndo && draftTextIdRef.current === id) {
         draftTextIdRef.current = null;
         const existing = itemsRef.current.find((it) => it.id === id && it.kind === "text");
@@ -21785,6 +22633,7 @@
           itemsRef.current = next;
           setHistory((prev) => pushHistory({ ...prev, present: base }, next));
           editVersionRef.current += 1;
+          setUndoToast(null);
           setSaveState("dirty");
           return;
         }
@@ -21794,7 +22643,7 @@
       const markDirty = draftTextIdRef.current === id ? false : !isPassiveMetaPatch(patch);
       commitItems(next, false, markDirty);
     }, [commitItems]);
-    const saveBoard = (0, import_react12.useCallback)(async () => {
+    const saveBoard = (0, import_react15.useCallback)(async () => {
       if (savingInFlightRef.current) {
         const prevOk = await savingInFlightRef.current;
         if (saveStateRef.current !== "dirty") return prevOk;
@@ -21807,18 +22656,28 @@
         setSaveState("saving");
         try {
           const currentItems = itemsRef.current;
+          if (pendingEmbeddedByteSize(embeddedBlobsRef.current, currentItems) > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+            setSaveState("error");
+            showToast(translate(localeRef.current, "importReasonAggregate"));
+            return false;
+          }
           const keepAttachmentIds = [];
           const newAttachments = {};
           for (const item of currentItems) {
             if ((item.kind === "image" || item.kind === "video" || item.kind === "audio") && item.source.kind === "embedded") {
               const id = item.source.attachmentId;
               const entry = embeddedBlobsRef.current[id];
-              if (entry?.isNew && entry.base64) {
-                newAttachments[id] = {
-                  base64: entry.base64,
-                  fileName: entry.fileName,
-                  mimeType: entry.mimeType
-                };
+              if (entry?.isNew) {
+                const encoded = entry.base64 ?? (entry.pendingBase64 ? await entry.pendingBase64 : void 0);
+                if (encoded) {
+                  newAttachments[id] = {
+                    base64: encoded,
+                    fileName: entry.fileName,
+                    mimeType: entry.mimeType
+                  };
+                } else {
+                  keepAttachmentIds.push(id);
+                }
               } else {
                 keepAttachmentIds.push(id);
               }
@@ -21836,14 +22695,25 @@
             viewport: viewportRef.current,
             items: currentItems
           };
-          const res = await hostBridge.invokeCommand("board.save", {
+          const saveInput = {
             assetId: asset.assetId,
             expectedRevisionId: revisionRef.current || void 0,
             document: nextDoc,
             keepAttachmentIds,
             newAttachments,
             ...previewPngBase64 ? { previewPngBase64 } : {}
-          });
+          };
+          let inputSize = getJsonUtf8ByteSize(saveInput);
+          if (inputSize > MAX_PLUGIN_JSON_RPC_BYTES && previewPngBase64) {
+            delete saveInput.previewPngBase64;
+            inputSize = getJsonUtf8ByteSize(saveInput);
+          }
+          if (inputSize > MAX_PLUGIN_JSON_RPC_BYTES) {
+            setSaveState("error");
+            showToast(translate(localeRef.current, "savePayloadTooLarge"));
+            return false;
+          }
+          const res = await hostBridge.invokeCommand("board.save", saveInput);
           revisionRef.current = res.revisionId;
           setRevisionId(res.revisionId);
           setBoardDoc(nextDoc);
@@ -21875,19 +22745,19 @@
       savingInFlightRef.current = run;
       return run;
     }, [theme]);
-    (0, import_react12.useEffect)(() => {
+    (0, import_react15.useEffect)(() => {
       const isDirty = Boolean(boardDoc) && (saveState === "dirty" || saveState === "error");
       hostBridge.notifyDirtyState(isDirty, activeBoardAsset?.displayName ?? boardDoc?.title);
     }, [activeBoardAsset?.displayName, boardDoc, saveState]);
-    (0, import_react12.useEffect)(() => hostBridge.onSaveRequested(() => saveBoard()), [saveBoard]);
-    (0, import_react12.useEffect)(() => {
-      if (saveState !== "dirty" || settings.autoSaveIntervalMs <= 0) return;
+    (0, import_react15.useEffect)(() => hostBridge.onSaveRequested(() => saveBoard()), [saveBoard]);
+    (0, import_react15.useEffect)(() => {
+      if (saveState !== "dirty" || !settings.autoSaveOnEdit) return;
       const timer = window.setTimeout(() => {
         void saveBoard();
-      }, settings.autoSaveIntervalMs);
+      }, 350);
       return () => window.clearTimeout(timer);
-    }, [saveState, settings.autoSaveIntervalMs, saveBoard, items]);
-    const insertLinkedAssets = (0, import_react12.useCallback)((assetsToInsert, centerWorld) => {
+    }, [saveState, settings.autoSaveOnEdit, saveBoard, items, boardDoc]);
+    const insertLinkedAssets = (0, import_react15.useCallback)((assetsToInsert, centerWorld) => {
       if (assetsToInsert.length === 0) return;
       const origin = centerWorld ?? screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
       const slots = computeLinkedInsertSlots(assetsToInsert, origin);
@@ -21964,9 +22834,46 @@
       commitItems([...itemsRef.current, ...created], true);
       setSelectedIds(new Set(created.map((c) => c.id)));
     }, [commitItems, linkedAssets, stageSize.height, stageSize.width]);
-    const insertExternalFiles = (0, import_react12.useCallback)(async (files, centerWorld) => {
-      const mediaFiles = files.filter((f) => f.type.startsWith("image/") || f.type.startsWith("video/") || f.type.startsWith("audio/"));
-      if (mediaFiles.length === 0) return;
+    const insertExternalFiles = (0, import_react15.useCallback)(async (files, centerWorld) => {
+      const isSupportedMedia = (file) => file.type.startsWith("image/") || file.type.startsWith("video/") || file.type.startsWith("audio/");
+      const acceptedFiles = files.slice(0, MAX_EXTERNAL_PASTE_FILES);
+      const overPasteLimitFiles = files.slice(MAX_EXTERNAL_PASTE_FILES);
+      const mediaWithinPasteLimit = acceptedFiles.filter(isSupportedMedia);
+      const unsupportedFiles = acceptedFiles.filter((file) => !isSupportedMedia(file));
+      let remainingEmbeddedBytes = settings.pasteExternalAsLibraryAsset ? Number.POSITIVE_INFINITY : Math.max(0, MAX_SAFE_EMBEDDED_RPC_BYTES - pendingEmbeddedByteSize(embeddedBlobsRef.current, itemsRef.current));
+      const mediaFiles = [];
+      const tooLargeFiles = [];
+      const overEmbeddedBudgetFiles = [];
+      for (const file of mediaWithinPasteLimit) {
+        if (file.size > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+          tooLargeFiles.push(file);
+        } else if (!settings.pasteExternalAsLibraryAsset && file.size > remainingEmbeddedBytes) {
+          overEmbeddedBudgetFiles.push(file);
+        } else {
+          mediaFiles.push(file);
+          if (!settings.pasteExternalAsLibraryAsset) remainingEmbeddedBytes -= file.size;
+        }
+      }
+      const skippedFiles = [
+        ...unsupportedFiles.map((file) => ({ fileName: file.name || "file", reason: "unsupported-format" })),
+        ...overPasteLimitFiles.map((file) => ({ fileName: file.name || "file", reason: "paste-limit" })),
+        ...tooLargeFiles.map((file) => ({ fileName: file.name || "file", reason: "embedded-transfer-too-large-for-memory" })),
+        ...overEmbeddedBudgetFiles.map((file) => ({ fileName: file.name || "file", reason: "embedded-paste-budget-exceeded" }))
+      ];
+      const showImportSkips = () => {
+        if (skippedFiles.length === 0) return;
+        const details = skippedFiles.slice(0, 2).map(
+          (file) => translate(localeRef.current, "importSkipReason", {
+            fileName: file.fileName,
+            reason: importSkipReasonLabel(localeRef.current, file.reason)
+          })
+        );
+        showToast(`${translate(localeRef.current, "importSkip", { count: skippedFiles.length })}: ${details.join(" \xB7 ")}`);
+      };
+      if (mediaFiles.length === 0) {
+        showImportSkips();
+        return;
+      }
       if (settings.pasteExternalAsLibraryAsset) {
         const imported = [];
         for (const file of mediaFiles) {
@@ -21984,6 +22891,7 @@
         }
         insertLinkedAssets(imported, centerWorld);
         showToast(translate(locale, "pasteAssetsToast", { count: imported.length }));
+        showImportSkips();
         return;
       }
       const origin = centerWorld ?? screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
@@ -21993,14 +22901,27 @@
       for (let i = 0; i < mediaFiles.length; i += 1) {
         const file = mediaFiles[i];
         const attachmentId = crypto.randomUUID();
-        const base64 = await fileToBase64(file);
         const blobUrl = URL.createObjectURL(file);
         const mimeType = file.type || "application/octet-stream";
         const fileName = file.name || `media-${Date.now()}.${mimeType.startsWith("video/") ? "mp4" : "png"}`;
+        const pendingBase64 = fileToBase64(file).then((encoded) => {
+          const current = embeddedBlobsRef.current[attachmentId];
+          if (current && current.isNew) {
+            embeddedBlobsRef.current = {
+              ...embeddedBlobsRef.current,
+              [attachmentId]: { ...current, base64: encoded }
+            };
+            setEmbeddedBlobs((prev) => {
+              const existing = prev[attachmentId];
+              return existing ? { ...prev, [attachmentId]: { ...existing, base64: encoded } } : prev;
+            });
+          }
+          return encoded;
+        });
         newBlobs[attachmentId] = {
           attachmentId,
           blobUrl,
-          base64,
+          pendingBase64,
           fileName,
           mimeType,
           byteSize: file.size,
@@ -22062,19 +22983,21 @@
           });
         }
       }
+      embeddedBlobsRef.current = { ...embeddedBlobsRef.current, ...newBlobs };
       setEmbeddedBlobs((prev) => ({ ...prev, ...newBlobs }));
       commitItems([...itemsRef.current, ...created], true);
       setSelectedIds(new Set(created.map((c) => c.id)));
       showToast(translate(locale, "pasteEmbeddedToast", { count: created.length }));
+      showImportSkips();
     }, [commitItems, insertLinkedAssets, locale, settings.pasteExternalAsLibraryAsset, showToast, stageSize.height, stageSize.width]);
-    const handleSaveEmbeddedToLibrary = (0, import_react12.useCallback)(async (item, targetFolderId) => {
+    const handleSaveEmbeddedToLibrary = (0, import_react15.useCallback)(async (item, targetFolderId) => {
       if (item.source.kind !== "embedded") return;
       const { attachmentId, fileName } = item.source;
       const blobEntry = embeddedBlobsRef.current[attachmentId];
       if (!blobEntry) return;
       setImportingEmbeddedId(item.id);
       try {
-        let base64 = blobEntry.base64;
+        let base64 = blobEntry.base64 ?? (blobEntry.pendingBase64 ? await blobEntry.pendingBase64 : void 0);
         if (!base64) {
           const resp = await fetch(blobEntry.blobUrl);
           const blob = await resp.blob();
@@ -22111,7 +23034,29 @@
         setImportingEmbeddedId(null);
       }
     }, [updateItem, showToast]);
-    const handleExtractVideoFrame = (0, import_react12.useCallback)((item, videoEl) => {
+    const handleBatchSaveEmbeddedToLibrary = (0, import_react15.useCallback)(async (selected, targetFolderId = activeBoardRef.current?.managedFolderId ?? null) => {
+      const result = await saveEmbeddedMediaSequentially(
+        selected,
+        targetFolderId,
+        async (item, folderId) => {
+          await handleSaveEmbeddedToLibrary(item, folderId);
+          const current = itemsRef.current.find((candidate) => candidate.id === item.id);
+          if (!current || current.kind !== "image" && current.kind !== "video" && current.kind !== "audio" || current.source.kind !== "asset") {
+            throw new Error("Embedded import did not create a library link.");
+          }
+        },
+        ({ processed, total }) => showToast(translate(localeRef.current, "batchSaveProgress", { done: processed, total }))
+      );
+      if (result.failures.length === 0 && result.skippedLockedCount === 0) {
+        showToast(translate(localeRef.current, "batchSaveComplete", { count: result.savedIds.length }));
+      } else {
+        showToast(translate(localeRef.current, "batchSavePartial", {
+          saved: result.savedIds.length,
+          failed: result.failures.length + result.skippedLockedCount
+        }));
+      }
+    }, [handleSaveEmbeddedToLibrary, showToast]);
+    const handleExtractVideoFrame = (0, import_react15.useCallback)((item, videoEl) => {
       if (videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
       const canvas = document.createElement("canvas");
       canvas.width = videoEl.videoWidth;
@@ -22121,6 +23066,10 @@
       ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
       canvas.toBlob((blob) => {
         if (!blob) return;
+        if (pendingEmbeddedByteSize(embeddedBlobsRef.current, itemsRef.current) + blob.size > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+          showToast(translate(localeRef.current, "importReasonAggregate"));
+          return;
+        }
         void fileToBase64(blob).then((base64) => {
           const attachmentId = crypto.randomUUID();
           const blobUrl = URL.createObjectURL(blob);
@@ -22166,7 +23115,7 @@
         });
       }, "image/png");
     }, [commitItems, locale, showToast]);
-    const handleExtractPalette = (0, import_react12.useCallback)((itemId) => {
+    const handleExtractPalette = (0, import_react15.useCallback)((itemId) => {
       const img = imageElsRef.current.get(itemId);
       const target = itemsRef.current.find((it) => it.id === itemId);
       if (!img || !target || target.kind !== "image") return;
@@ -22187,12 +23136,15 @@
       commitItems([...itemsRef.current, swatch], true);
       setSelectedIds(/* @__PURE__ */ new Set([swatch.id]));
     }, [commitItems, locale]);
-    const copySelectedToInternalClipboard = (0, import_react12.useCallback)(() => {
-      const selected = itemsRef.current.filter((it) => selectedIds.has(it.id));
-      if (selected.length === 0) return;
+    const copySelectedToInternalClipboard = (0, import_react15.useCallback)((ids = selectedIds) => {
+      const selected = itemsRef.current.filter((it) => ids.has(it.id));
+      if (selected.length === 0) return null;
       const copiedAt = Date.now();
-      internalClipboardRef.current = { items: selected, copiedAt, serpentSigAtCopy: null };
-      void hostBridge.invokeCommand("board.paste-clipboard").then((clip) => {
+      const copyToken = `serpentboard-internal:${crypto.randomUUID()}`;
+      internalClipboardRef.current = { items: selected, copiedAt, serpentSigAtCopy: null, copyToken };
+      void navigator.clipboard?.writeText(copyToken).catch(() => void 0);
+      hostBridge.writeTextToClipboard(copyToken);
+      void hostBridge.invokeCommand("board.paste-clipboard", { checkAssetsOnly: true }).then((clip) => {
         const current = internalClipboardRef.current;
         if (!current || current.copiedAt !== copiedAt) return;
         const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(",");
@@ -22201,8 +23153,19 @@
           serpentSigAtCopy: sig || null
         };
       }).catch(() => void 0);
+      return copyToken;
     }, [selectedIds]);
-    const pasteInternalClipboard = (0, import_react12.useCallback)((targetWorld) => {
+    const cutSelectedToInternalClipboard = (0, import_react15.useCallback)((ids = selectedIds) => {
+      const cuttableIds = new Set(itemsRef.current.filter((item) => ids.has(item.id) && !item.locked).map((item) => item.id));
+      if (cuttableIds.size === 0) return null;
+      const token = copySelectedToInternalClipboard(cuttableIds);
+      if (!token) return null;
+      const remaining = itemsRef.current.filter((item) => !cuttableIds.has(item.id));
+      commitItems(remaining, true);
+      setSelectedIds((current) => new Set([...current].filter((id) => !cuttableIds.has(id))));
+      return token;
+    }, [commitItems, copySelectedToInternalClipboard, selectedIds]);
+    const pasteInternalClipboard = (0, import_react15.useCallback)((targetWorld) => {
       const buf = internalClipboardRef.current;
       if (!buf || buf.items.length === 0) return false;
       const z = nextZ(itemsRef.current);
@@ -22221,10 +23184,100 @@
       internalClipboardRef.current = { ...buf, items: clones };
       return true;
     }, [commitItems]);
-    const createRegionFromSelection = (0, import_react12.useCallback)((targetIds) => {
+    const handleHostPaste = (0, import_react15.useCallback)(async (targetWorld, nativeFiles = []) => {
+      try {
+        const clip = await hostBridge.invokeCommand("board.paste-clipboard", {
+          ...nativeFiles.length > 0 ? { checkAssetsOnly: true } : {},
+          pasteExternalAsLibraryAsset: settings.pasteExternalAsLibraryAsset,
+          targetFolderId: activeBoardRef.current?.managedFolderId ?? null
+        });
+        if (clip.assets?.length) {
+          insertLinkedAssets(clip.assets, targetWorld);
+        }
+        if (clip.importedAssets?.length) {
+          insertLinkedAssets(clip.importedAssets, targetWorld);
+        }
+        if (nativeFiles.length > 0) {
+          await insertExternalFiles(nativeFiles, targetWorld);
+          return true;
+        } else if (!clip.assets?.length && !clip.importedAssets?.length) {
+          const byteSizeOf = (file) => file.byteSize ?? embeddedBase64ByteLength(file.base64 ?? file.dataBase64);
+          const externalFiles = clip.externalFiles ?? [];
+          const limitedExternalFiles = externalFiles.slice(0, MAX_EXTERNAL_PASTE_FILES);
+          const overLimitFiles = externalFiles.slice(MAX_EXTERNAL_PASTE_FILES);
+          const oversized = [];
+          const overBudget = [];
+          const safeExternalFiles = [];
+          let remainingBytes = Math.max(0, MAX_SAFE_EMBEDDED_RPC_BYTES - (settings.pasteExternalAsLibraryAsset ? 0 : pendingEmbeddedByteSize(embeddedBlobsRef.current, itemsRef.current)));
+          for (const file of limitedExternalFiles) {
+            const size = byteSizeOf(file);
+            if (size > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+              oversized.push(file);
+            } else if (size > remainingBytes) {
+              overBudget.push(file);
+            } else {
+              safeExternalFiles.push(file);
+              remainingBytes -= size;
+            }
+          }
+          const safeFiles = externalClipboardFilesToFiles(safeExternalFiles);
+          if (safeFiles.length > 0) await insertExternalFiles(safeFiles, targetWorld);
+          const skipped = [
+            ...overLimitFiles.map((file) => ({ fileName: file.fileName, reason: "paste-limit" })),
+            ...oversized.map((file) => ({ fileName: file.fileName, reason: "embedded-transfer-too-large-for-memory" })),
+            ...overBudget.map((file) => ({ fileName: file.fileName, reason: "embedded-paste-budget-exceeded" }))
+          ];
+          if (skipped.length > 0) {
+            const details = skipped.slice(0, 2).map(
+              (file) => translate(localeRef.current, "importSkipReason", {
+                fileName: file.fileName,
+                reason: importSkipReasonLabel(localeRef.current, file.reason)
+              })
+            );
+            showToast(`${translate(localeRef.current, "importSkip", { count: skipped.length })}: ${details.join(" \xB7 ")}`);
+            return true;
+          }
+        }
+        const skipCount = clip.externalFileSkipCount ?? clip.externalFileSkips?.length ?? 0;
+        const importedCount = (clip.assets?.length ?? 0) + (clip.importedAssets?.length ?? 0);
+        const requestedImportCount = clip.externalFileImportRequestedCount ?? 0;
+        const importFailureCount = clip.externalFileImportStatus && clip.externalFileImportStatus !== "completed" ? Math.max(0, requestedImportCount - (clip.importedAssets?.length ?? 0)) : 0;
+        const notices = [];
+        if (importedCount > 0) {
+          notices.push(translate(localeRef.current, "pasteAssetsToast", { count: importedCount }));
+        }
+        if (skipCount > 0) {
+          const details = (clip.externalFileSkips ?? []).slice(0, 2).map(
+            (skip) => translate(localeRef.current, "importSkipReason", {
+              fileName: skip.fileName,
+              reason: importSkipReasonLabel(localeRef.current, skip.reason)
+            })
+          );
+          notices.push(`${translate(localeRef.current, "importSkip", { count: skipCount })}${details.length ? `: ${details.join(" \xB7 ")}` : ""}`);
+        }
+        if (importFailureCount > 0) {
+          notices.push(`${translate(localeRef.current, "importSkip", { count: importFailureCount })}: ${clip.externalFileImportStatus}`);
+        } else if (clip.externalFileImportStatus && clip.externalFileImportStatus !== "completed" && importedCount === 0) {
+          notices.push(`${translate(localeRef.current, "importSkip", { count: requestedImportCount })}: ${clip.externalFileImportStatus}`);
+        }
+        if (notices.length > 0) {
+          showToast(notices.join(" \xB7 "));
+          return true;
+        }
+        return Boolean(clip.assets?.length || clip.importedAssets?.length || clip.externalFiles?.length);
+      } catch {
+        if (nativeFiles.length > 0) {
+          await insertExternalFiles(nativeFiles, targetWorld);
+          return true;
+        }
+        return pasteInternalClipboard(targetWorld);
+      }
+    }, [insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, settings.pasteExternalAsLibraryAsset, showToast]);
+    const createRegionFromSelection = (0, import_react15.useCallback)((targetIds) => {
       const ids = targetIds ?? selectedIds;
-      const sel = itemsRef.current.filter((it) => ids.has(it.id) && !it.hidden);
+      const sel = visibleItemsRef.current.filter((it) => ids.has(it.id));
       if (sel.length === 0) return;
+      const visibleIds = new Set(sel.map((item) => item.id));
       const bounds = getCombinedBounds(sel);
       if (!bounds) return;
       const frameZ = nextZ(itemsRef.current);
@@ -22243,7 +23296,7 @@
       };
       let memberZ = frameZ + 1;
       const next = itemsRef.current.map((it) => {
-        if (!ids.has(it.id) || it.kind === "frame") return it;
+        if (!visibleIds.has(it.id) || it.kind === "frame") return it;
         const z = Math.max(it.zIndex, memberZ);
         memberZ = z + 1;
         return { ...it, frameId: frame.id, zIndex: z };
@@ -22251,8 +23304,29 @@
       commitItems([...next, frame], true);
       setSelectedIds(/* @__PURE__ */ new Set([frame.id]));
     }, [commitItems, selectedIds]);
-    const nativePasteHandledRef = (0, import_react12.useRef)(0);
-    (0, import_react12.useEffect)(() => {
+    const nativePasteHandledRef = (0, import_react15.useRef)(0);
+    (0, import_react15.useEffect)(() => {
+      const onCopy = (e) => {
+        if (!boardDocRef.current || editingNodeIdRef.current !== null || selectedIds.size === 0) return;
+        const target = e.target;
+        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+          return;
+        }
+        const token = copySelectedToInternalClipboard();
+        if (token && e.clipboardData) {
+          e.preventDefault();
+          e.clipboardData.setData("text/plain", token);
+        }
+      };
+      const onCut = (e) => {
+        if (!boardDocRef.current || editingNodeIdRef.current !== null || selectedIds.size === 0) return;
+        const target = e.target;
+        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+        const token = cutSelectedToInternalClipboard();
+        if (!token || !e.clipboardData) return;
+        e.preventDefault();
+        e.clipboardData.setData("text/plain", token);
+      };
       const onPaste = (e) => {
         if (!boardDocRef.current) return;
         const target = e.target;
@@ -22263,43 +23337,19 @@
         e.preventDefault();
         const files = e.clipboardData ? Array.from(e.clipboardData.files) : [];
         const text = e.clipboardData?.getData("text/plain") ?? "";
+        const trimmedText = text.trim();
         const targetWorld = resolvePasteWorld();
+        const internalAtPaste = internalClipboardRef.current;
+        if (internalAtPaste && internalAtPaste.items.length > 0 && trimmedText === internalAtPaste.copyToken) {
+          pasteInternalClipboard(targetWorld);
+          return;
+        }
         void (async () => {
-          try {
-            const clip = await hostBridge.invokeCommand("board.paste-clipboard");
-            const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(",") || null;
-            const internal = internalClipboardRef.current;
-            if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-              if (files.length > 0) {
-                await insertExternalFiles(files, targetWorld);
-                return;
-              }
-              if (pasteInternalClipboard(targetWorld)) return;
-            }
-            if (clip.assets && clip.assets.length > 0) {
-              insertLinkedAssets(clip.assets, targetWorld);
-              showToast(translate(locale, "pasteAssetsToast", { count: clip.assets.length }));
-              return;
-            }
-            if (files.length > 0) {
-              await insertExternalFiles(files, targetWorld);
-              return;
-            }
-            const converted = externalClipboardFilesToFiles(clip.externalFiles);
-            if (converted.length > 0) {
-              await insertExternalFiles(converted, targetWorld);
-              return;
-            }
-            if (pasteInternalClipboard(targetWorld)) return;
-          } catch {
-            if (files.length > 0) {
-              await insertExternalFiles(files, targetWorld);
-              return;
-            }
-            if (pasteInternalClipboard(targetWorld)) return;
-          }
-          if (text.trim().length > 0) {
-            const pastedText = text.trim();
+          const didPaste = await handleHostPaste(targetWorld, files);
+          if (didPaste) return;
+          if (trimmedText.length === 0 && pasteInternalClipboard(targetWorld)) return;
+          if (trimmedText.length > 0) {
+            const pastedText = trimmedText;
             const w = Math.max(220, Math.min(480, Math.ceil(fontSize * 12)));
             const h = Math.max(40, Math.ceil(fontSize * 1.4) + 12);
             const txtNode = {
@@ -22318,7 +23368,8 @@
               align: textStyle.align,
               color: strokeColor,
               ...textStyle.strokeWidth > 0 ? { strokeColor: textStyle.strokeColor, strokeWidth: textStyle.strokeWidth } : {},
-              showBackground: false,
+              showBackground: textBackground.showBackground,
+              ...textBackground.showBackground ? { backgroundColor: textBackground.backgroundColor } : {},
               zIndex: nextZ(itemsRef.current),
               createdAt: (/* @__PURE__ */ new Date()).toISOString()
             };
@@ -22327,12 +23378,19 @@
           }
         })();
       };
+      window.addEventListener("copy", onCopy);
+      window.addEventListener("cut", onCut);
       window.addEventListener("paste", onPaste);
-      return () => window.removeEventListener("paste", onPaste);
-    }, [commitItems, fontSize, insertExternalFiles, insertLinkedAssets, locale, pasteInternalClipboard, resolvePasteWorld, showToast, strokeColor, textStyle]);
-    (0, import_react12.useEffect)(() => {
+      return () => {
+        window.removeEventListener("copy", onCopy);
+        window.removeEventListener("cut", onCut);
+        window.removeEventListener("paste", onPaste);
+      };
+    }, [commitItems, copySelectedToInternalClipboard, cutSelectedToInternalClipboard, fontSize, handleHostPaste, pasteInternalClipboard, resolvePasteWorld, selectedIds.size, strokeColor, textBackground, textStyle]);
+    (0, import_react15.useEffect)(() => {
       const onKeyDown = (e) => {
         if (e.key === "Shift") setShiftHeld(true);
+        if (e.key === "Alt") setAltHeld(true);
         const mod = e.metaKey || e.ctrlKey;
         if (mod && e.key.toLowerCase() === "s") {
           e.preventDefault();
@@ -22350,6 +23408,11 @@
         }
         const target = e.target;
         if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+          return;
+        }
+        if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          setBoardSearchOpen(true);
           return;
         }
         if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "b") {
@@ -22382,11 +23445,17 @@
           }
           return;
         }
-        if (mod && e.key.toLowerCase() === "c" && selectedIds.size > 0) {
+        if (mod && (e.code === "KeyC" || e.key.toLowerCase() === "c") && selectedIds.size > 0) {
+          e.preventDefault();
           copySelectedToInternalClipboard();
           return;
         }
-        if (mod && e.key.toLowerCase() === "d" && selectedIds.size > 0) {
+        if (mod && (e.code === "KeyX" || e.key.toLowerCase() === "x") && selectedIds.size > 0) {
+          e.preventDefault();
+          cutSelectedToInternalClipboard();
+          return;
+        }
+        if (mod && (e.code === "KeyD" || e.key.toLowerCase() === "d") && selectedIds.size > 0) {
           e.preventDefault();
           copySelectedToInternalClipboard();
           pasteInternalClipboard();
@@ -22397,38 +23466,42 @@
           createRegionFromSelection();
           return;
         }
-        if (mod && e.key.toLowerCase() === "v") {
+        if (mod && (e.code === "KeyV" || e.key.toLowerCase() === "v")) {
           const keyDownAt = Date.now();
           const targetWorld = resolvePasteWorld();
           window.setTimeout(() => {
             if (nativePasteHandledRef.current >= keyDownAt - 10) return;
             if (!boardDocRef.current) return;
-            void hostBridge.invokeCommand("board.paste-clipboard").then(async (clip) => {
-              const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(",") || null;
+            void (async () => {
+              if (await handleHostPaste(targetWorld)) return;
+              let clipText = "";
+              try {
+                clipText = (await navigator.clipboard?.readText())?.trim() ?? "";
+              } catch {
+                clipText = "";
+              }
               const internal = internalClipboardRef.current;
-              if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
+              if (internal && (!clipText || clipText === internal.copyToken)) {
                 pasteInternalClipboard(targetWorld);
-                return;
               }
-              if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets, targetWorld);
-                showToast(translate(localeRef.current, "pasteAssetsToast", { count: clip.assets.length }));
-              } else {
-                const converted = externalClipboardFilesToFiles(clip.externalFiles);
-                if (converted.length > 0) {
-                  await insertExternalFiles(converted, targetWorld);
-                } else {
-                  pasteInternalClipboard(targetWorld);
-                }
-              }
-            }).catch(() => {
-              pasteInternalClipboard(targetWorld);
-            });
+            })();
           }, 40);
+          return;
+        }
+        if (!IS_MAC && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "y") {
+          e.preventDefault();
+          setUndoToast(null);
+          setHistory((prev) => {
+            if (prev.future.length === 0) return prev;
+            editVersionRef.current += 1;
+            setSaveState("dirty");
+            return redoHistory(prev);
+          });
           return;
         }
         if (mod && e.key.toLowerCase() === "z") {
           e.preventDefault();
+          setUndoToast(null);
           lastBrushAnchorRef.current = null;
           setHistory((prev) => {
             const canChange = e.shiftKey ? prev.future.length > 0 : prev.past.length > 0;
@@ -22441,7 +23514,7 @@
         }
         if (mod && e.key.toLowerCase() === "a") {
           e.preventDefault();
-          setSelectedIds(new Set(itemsRef.current.filter((it) => !it.hidden).map((it) => it.id)));
+          setSelectedIds(new Set(visibleItemsRef.current.map((it) => it.id)));
           return;
         }
         if (mod && e.key === "0") {
@@ -22451,25 +23524,35 @@
         }
         if (e.shiftKey && !mod && !e.altKey && e.code === "Digit1") {
           e.preventDefault();
-          const bounds = getCombinedBounds(itemsRef.current);
+          const bounds = getCombinedBounds(visibleItemsRef.current);
           if (bounds) setViewport(fitBoundsInViewport(bounds, stageSize.width, stageSize.height));
           return;
         }
         if (e.shiftKey && !mod && !e.altKey && e.code === "Digit2") {
           e.preventDefault();
-          const sel = itemsRef.current.filter((it) => selectedIds.has(it.id));
+          const sel = visibleItemsRef.current.filter((it) => selectedIds.has(it.id));
           const bounds = getCombinedBounds(sel);
           if (bounds) setViewport(fitBoundsInViewport(bounds, stageSize.width, stageSize.height));
           return;
         }
         if ((e.key === "Backspace" || e.key === "Delete") && selectedIds.size > 0) {
           e.preventDefault();
-          const remaining = itemsRef.current.filter((it) => !selectedIds.has(it.id) || it.locked);
+          const deletedItems = itemsRef.current.filter((it) => selectedIds.has(it.id) && !it.locked && visibleItemsRef.current.some((visible) => visible.id === it.id));
+          const deletedIds = new Set(deletedItems.map((it) => it.id));
+          const remaining = itemsRef.current.filter((it) => !deletedIds.has(it.id));
           if (remaining.length !== itemsRef.current.length) {
             lastBrushAnchorRef.current = null;
             commitItems(remaining, true);
+            showActionUndo("undoDeleteMessage", deletedItems);
             setSelectedIds(/* @__PURE__ */ new Set());
           }
+          return;
+        }
+        if (e.altKey && !mod && !e.shiftKey && selectedIds.size > 0 && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+          e.preventDefault();
+          const direction = e.key === "ArrowUp" ? "up" : "down";
+          const next = moveSelectedOneLayer(itemsRef.current, selectedIds, direction);
+          if (next.some((item, index) => item !== itemsRef.current[index])) commitItems(next, true);
           return;
         }
         if (!mod && !e.altKey && selectedIds.size > 0) {
@@ -22505,6 +23588,10 @@
             setCommandPaletteOpen(false);
             return;
           }
+          if (boardSearchOpen) {
+            setBoardSearchOpen(false);
+            return;
+          }
           setSelectedIds(/* @__PURE__ */ new Set());
           setCroppingId(null);
           selectTool("select");
@@ -22513,11 +23600,13 @@
       };
       const onKeyUp = (e) => {
         if (e.key === "Shift") setShiftHeld(false);
+        if (e.key === "Alt") setAltHeld(false);
         if (e.code === "Space") setSpaceHeld(false);
       };
       const onWindowBlur = () => {
         setSpaceHeld(false);
         setShiftHeld(false);
+        setAltHeld(false);
         setDragPreview(null);
         draggingLibraryAssetRef.current = null;
       };
@@ -22529,8 +23618,8 @@
         window.removeEventListener("keyup", onKeyUp);
         window.removeEventListener("blur", onWindowBlur);
       };
-    }, [commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showToast, stageSize.height, stageSize.width]);
-    (0, import_react12.useEffect)(() => {
+    }, [boardSearchOpen, commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, cutSelectedToInternalClipboard, handleHostPaste, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showActionUndo, showToast, stageSize.height, stageSize.width]);
+    (0, import_react15.useEffect)(() => {
       const el = stageRef.current;
       if (!el) return;
       const wheelSession = { lastIntent: null, lastEventAt: 0 };
@@ -22630,7 +23719,7 @@
           };
           setMarqueeBounds(null);
           if (box.width > 4 || box.height > 4) {
-            const hits = itemsRef.current.filter((it) => !it.hidden && rectsIntersect(box, getItemBounds(it))).map((it) => it.id);
+            const hits = visibleItemsRef.current.filter((it) => rectsIntersect(box, getItemBounds(it))).map((it) => it.id);
             setSelectedIds(new Set(hits));
           }
         };
@@ -22800,7 +23889,7 @@
         return;
       }
       if (activeTool === "connector") {
-        const from = findNearestAnchorOnItems(world.x, world.y, itemsRef.current, 28 / viewportRef.current.zoom);
+        const from = findNearestAnchorOnItems(world.x, world.y, visibleItemsRef.current, 28 / viewportRef.current.zoom);
         const conn = {
           id: crypto.randomUUID(),
           kind: "connector",
@@ -22816,7 +23905,7 @@
         setDraftConnector(current);
         const onMove = (ev) => {
           const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
-          const to = findNearestAnchorOnItems(pt.x, pt.y, itemsRef.current, 28 / viewportRef.current.zoom);
+          const to = findNearestAnchorOnItems(pt.x, pt.y, visibleItemsRef.current, 28 / viewportRef.current.zoom);
           current = { ...current, to };
           setDraftConnector(current);
         };
@@ -22880,6 +23969,7 @@
           }
           if (anyErased) {
             editVersionRef.current += 1;
+            setUndoToast(null);
             setHistory((prev) => pushHistory({ ...prev, present: baseItems }, workingItems));
             setSaveState("dirty");
           }
@@ -22916,7 +24006,8 @@
           align: textStyle.align,
           color: strokeColor,
           ...textStyle.strokeWidth > 0 ? { strokeColor: textStyle.strokeColor, strokeWidth: textStyle.strokeWidth } : {},
-          showBackground: false,
+          showBackground: textBackground.showBackground,
+          ...textBackground.showBackground ? { backgroundColor: textBackground.backgroundColor } : {},
           zIndex: nextZ(preCreateItems),
           createdAt: (/* @__PURE__ */ new Date()).toISOString()
         };
@@ -23016,7 +24107,7 @@
         window.addEventListener("mouseup", onUp);
       }
     };
-    const handleNodePointerDown = (0, import_react12.useCallback)((e, item) => {
+    const handleNodePointerDown = (0, import_react15.useCallback)((e, item) => {
       if (e.button !== 0 || spaceHeld || activeTool === "hand") return;
       e.stopPropagation();
       if (activeTool === "eraser") {
@@ -23055,14 +24146,21 @@
         }
       }
       const movingItems = baseItems.filter((it) => dragIds.has(it.id));
-      const staticItems = baseItems.filter((it) => !dragIds.has(it.id));
-      const baseBounds = getCombinedBounds(movingItems);
+      const duplicateOnDrag = e.altKey && movingItems.length > 0;
+      const activeClones = duplicateOnDrag ? cloneItemsBatchWithOffset(movingItems, 0, 0, nextZ(baseItems)) : null;
+      const duplicateIds = activeClones ? new Set(activeClones.map((c) => c.id)) : null;
+      const displayedMovingItems = visibleItemsRef.current.filter((it) => dragIds.has(it.id));
+      const staticItems = visibleItemsRef.current.filter((it) => duplicateOnDrag || !dragIds.has(it.id));
+      const baseBounds = getCombinedBounds(displayedMovingItems.length > 0 ? displayedMovingItems : movingItems);
       const startX = e.clientX;
       const startY = e.clientY;
       let moved = false;
       const onMove = (ev) => {
         if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 3) {
           moved = true;
+          if (duplicateOnDrag) {
+            document.body.style.cursor = buildDuplicateCursor();
+          }
         }
         if (!moved) return;
         const rawDx = (ev.clientX - startX) / viewportRef.current.zoom;
@@ -23084,12 +24182,18 @@
         } else {
           setSnapGuides([]);
         }
-        const next = baseItems.map((it) => dragIds.has(it.id) ? moveItemBy(it, dx, dy) : it);
-        setHistory((prev) => ({ ...prev, present: next }));
+        if (activeClones) {
+          const movedClones = activeClones.map((clone) => moveItemBy(clone, dx, dy));
+          setHistory((prev) => ({ ...prev, present: [...baseItems, ...movedClones] }));
+        } else {
+          const next = baseItems.map((it) => dragIds.has(it.id) ? moveItemBy(it, dx, dy) : it);
+          setHistory((prev) => ({ ...prev, present: next }));
+        }
       };
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        document.body.style.cursor = "";
         setSnapGuides([]);
         if (!moved && enterEditOnClick) {
           beginEditNode(item.id);
@@ -23097,9 +24201,10 @@
         }
         if (moved) {
           let finalItems = itemsRef.current;
+          const targetMoveIds = duplicateIds ?? dragIds;
           if (item.kind !== "frame") {
             finalItems = finalItems.map((it) => {
-              if (!dragIds.has(it.id) || it.kind === "frame") return it;
+              if (!targetMoveIds.has(it.id) || it.kind === "frame") return it;
               const cb = getItemBounds(it);
               const cx = (cb.minX + cb.maxX) / 2;
               const cy = (cb.minY + cb.maxY) / 2;
@@ -23113,9 +24218,12 @@
               }
               return it;
             });
-            setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
-          } else {
-            setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
+          }
+          editVersionRef.current += 1;
+          setUndoToast(null);
+          setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
+          if (duplicateIds) {
+            setSelectedIds(duplicateIds);
           }
           setSaveState("dirty");
         }
@@ -23123,14 +24231,17 @@
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     }, [activeTool, commitItems, selectedIds, snapEnabled, spaceHeld]);
-    const handleStartVectorResize = (0, import_react12.useCallback)((e, item, handle) => {
+    const handleStartVectorResize = (0, import_react15.useCallback)((e, item, handle) => {
       if (item.locked) return;
       const startX = e.clientX;
       const startY = e.clientY;
       const baseItems = itemsRef.current;
       const origBounds = getItemBounds(item);
       const minSize = 16;
+      let didMove = false;
       const onMove = (ev) => {
+        if (ev.clientX === startX && ev.clientY === startY) return;
+        didMove = true;
         const safeZoom = Math.max(0.05, viewportRef.current.zoom || 1);
         const dx = (ev.clientX - startX) / safeZoom;
         const dy = (ev.clientY - startY) / safeZoom;
@@ -23184,22 +24295,28 @@
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        if (!didMove) return;
         const finalItems = itemsRef.current;
+        editVersionRef.current += 1;
+        setUndoToast(null);
         setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
         setSaveState("dirty");
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     }, []);
-    const handleStartLineHandleDrag = (0, import_react12.useCallback)((e, item, handle) => {
+    const handleStartLineHandleDrag = (0, import_react15.useCallback)((e, item, handle) => {
       if (item.locked) return;
       const stageEl = stageRef.current;
       if (!stageEl) return;
       const baseItems = itemsRef.current;
+      let didMove = false;
       const itemsMap = new Map(baseItems.map((it) => [it.id, it]));
       const origP1 = item.kind === "shape" ? { x: item.x, y: item.y } : resolveAnchorPoint(item.from, itemsMap);
       const origP2 = item.kind === "shape" ? { x: item.x + item.w, y: item.y + item.h } : resolveAnchorPoint(item.to, itemsMap);
       const onMove = (ev) => {
+        if (ev.clientX === e.clientX && ev.clientY === e.clientY) return;
+        didMove = true;
         const rect = stageEl.getBoundingClientRect();
         const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
         const next = baseItems.map((it) => {
@@ -23289,18 +24406,21 @@
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        if (!didMove) return;
         const finalItems = itemsRef.current;
+        editVersionRef.current += 1;
+        setUndoToast(null);
         setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
         setSaveState("dirty");
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     }, []);
-    const handleResetLineCurve = (0, import_react12.useCallback)((item) => {
+    const handleResetLineCurve = (0, import_react15.useCallback)((item) => {
       if (item.locked) return;
       updateItem(item.id, { controlPoint: null }, true);
     }, [updateItem]);
-    const handleStartResize = (0, import_react12.useCallback)((e, item, handle) => {
+    const handleStartResize = (0, import_react15.useCallback)((e, item, handle) => {
       if (!("x" in item && "y" in item && "w" in item && "h" in item)) return;
       if (!Number.isFinite(item.x) || !Number.isFinite(item.y) || !Number.isFinite(item.w) || !Number.isFinite(item.h)) {
         return;
@@ -23308,6 +24428,7 @@
       const startX = e.clientX;
       const startY = e.clientY;
       const baseItems = itemsRef.current;
+      let didMove = false;
       const minW = item.kind === "audio" ? 200 : 40;
       const minH = item.kind === "audio" ? 56 : 40;
       const orig = {
@@ -23319,6 +24440,8 @@
       const isCroppingThis = croppingId === item.id && item.kind === "image";
       const origCrop = item.kind === "image" ? item.crop ?? { x: 0, y: 0, w: 1, h: 1 } : null;
       const onMove = (ev) => {
+        if (ev.clientX === startX && ev.clientY === startY) return;
+        didMove = true;
         const safeZoom = Math.max(0.05, Number.isFinite(viewportRef.current.zoom) ? viewportRef.current.zoom : 1);
         const dx = (ev.clientX - startX) / safeZoom;
         const dy = (ev.clientY - startY) / safeZoom;
@@ -23358,7 +24481,7 @@
         let w = resized.w;
         let h = resized.h;
         if (snapEnabled) {
-          const otherItems = baseItems.filter((it) => it.id !== item.id && !it.hidden);
+          const otherItems = visibleItemsRef.current.filter((it) => it.id !== item.id);
           const snap = computeResizeSnap(
             { minX: x, minY: y, maxX: x + w, maxY: y + h, width: w, height: h },
             {
@@ -23393,14 +24516,17 @@
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
         setSnapGuides([]);
+        if (!didMove) return;
         const finalItems = itemsRef.current;
+        editVersionRef.current += 1;
+        setUndoToast(null);
         setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
         setSaveState("dirty");
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
     }, [croppingId, snapEnabled]);
-    const handleStartLibraryAssetDrag = (0, import_react12.useCallback)((asset, startEvent, onDragStarted) => {
+    const handleStartLibraryAssetDrag = (0, import_react15.useCallback)((asset, startEvent, onDragStarted) => {
       if (!boardDoc) return;
       const startX = startEvent.clientX;
       const startY = startEvent.clientY;
@@ -23435,7 +24561,7 @@
         const world = screenToWorld(viewportRef.current, clientX - rect.left, clientY - rect.top);
         const snapped = computeSnappedDropPlacement({
           origin: world,
-          otherItems: itemsRef.current,
+          otherItems: visibleItemsRef.current,
           thresholdWorld: 8 / viewportRef.current.zoom,
           snapEnabled,
           asset
@@ -23494,7 +24620,7 @@
           const asset = JSON.parse(assetJson);
           const snapped = computeSnappedDropPlacement({
             origin: world,
-            otherItems: itemsRef.current,
+            otherItems: visibleItemsRef.current,
             thresholdWorld: 8 / viewportRef.current.zoom,
             snapEnabled,
             asset
@@ -23507,7 +24633,7 @@
       if (draggingAsset && e.dataTransfer.files.length === 0) {
         const snapped = computeSnappedDropPlacement({
           origin: world,
-          otherItems: itemsRef.current,
+          otherItems: visibleItemsRef.current,
           thresholdWorld: 8 / viewportRef.current.zoom,
           snapEnabled,
           asset: draggingAsset
@@ -23519,7 +24645,7 @@
       if (files.length > 0) {
         const snapped = computeSnappedDropPlacement({
           origin: world,
-          otherItems: itemsRef.current,
+          otherItems: visibleItemsRef.current,
           thresholdWorld: 8 / viewportRef.current.zoom,
           snapEnabled,
           externalCount: files.length
@@ -23527,96 +24653,107 @@
         void insertExternalFiles(files, snapped.world);
       }
     };
-    const handleExport = async (options) => {
-      let targetItems = items;
-      let bounds;
-      if (options.scope === "selection" && selectedIds.size > 0) {
-        targetItems = items.filter((it) => selectedIds.has(it.id));
-        bounds = getCombinedBounds(targetItems);
-      } else if (options.scope === "frame" && options.frameId) {
-        const frame = items.find((it) => it.id === options.frameId && it.kind === "frame");
-        if (frame) {
-          bounds = getItemBounds(frame);
-          targetItems = items.filter((it) => rectsIntersect(bounds, getItemBounds(it)));
-        }
-      }
-      const bgColor = theme === "light" ? "#f5f6f8" : "#1b1d22";
-      const baseName = (boardDoc?.title || "SerpentBoard").replace(/\.serpboard$/iu, "");
-      const fileName = `${baseName}.${options.format}`;
-      if (options.format === "svg") {
-        const svg = exportBoardToSvgString({ items: targetItems, bounds, backgroundColor: bgColor });
-        if (options.destination === "download") {
-          const blob = new Blob([svg], { type: "image/svg+xml" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = fileName;
-          a.click();
-          URL.revokeObjectURL(url);
-        } else {
-          const base64 = btoa(unescape(encodeURIComponent(svg)));
-          await hostBridge.invokeCommand(
-            "board.export-to-library",
-            {
-              dataBase64: base64,
-              fileName,
-              targetFolderId: options.targetFolderId ?? null
-            },
-            12e4
-          );
-        }
-        showToast(translate(locale, "exportSuccess"));
+    const renderImageToClipboard = (0, import_react15.useCallback)(async (requestedItems, requestedBounds) => {
+      if (visibleItemsRef.current.length === 0) {
+        showToast(translate(localeRef.current, "renderEmptyToast"));
         return;
       }
-      const canvas = await renderBoardToCanvas({
-        items: targetItems,
-        bounds,
-        scale: options.scale,
-        backgroundColor: bgColor,
-        imageElements: imageElsRef.current,
-        videoElements: videoElsRef.current,
-        resolveImageSrc: (imgItem) => imgItem.source.kind === "embedded" ? embeddedBlobsRef.current[imgItem.source.attachmentId]?.blobUrl : hostBridge.buildLibraryMediaUrl("source", imgItem.source.assetId)
-      });
-      const mime = options.format === "jpeg" ? "image/jpeg" : "image/png";
-      const dataUrl = canvas.toDataURL(mime, 0.92);
-      if (options.destination === "download") {
-        const a = document.createElement("a");
-        a.href = dataUrl;
-        a.download = fileName;
-        a.click();
-      } else {
-        const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
-        await hostBridge.invokeCommand(
-          "board.export-to-library",
-          {
-            dataBase64: base64,
-            fileName,
-            targetFolderId: options.targetFolderId ?? null
-          },
-          12e4
-        );
+      const targetItems = requestedItems ? [...requestedItems] : selectedIds.size > 0 ? visibleItemsRef.current.filter((it) => selectedIds.has(it.id)) : visibleItemsRef.current;
+      const bounds = requestedBounds ?? getCombinedBounds(targetItems);
+      if (!bounds) {
+        showToast(translate(localeRef.current, "renderEmptyToast"));
+        return;
       }
-      showToast(translate(locale, "exportSuccess"));
-    };
-    const selectedItems = (0, import_react12.useMemo)(
-      () => items.filter((it) => selectedIds.has(it.id)),
-      [items, selectedIds]
+      try {
+        const bgColor = theme === "light" ? "#f5f6f8" : "#1b1d22";
+        const canvas = await renderBoardToCanvas({
+          items: targetItems,
+          bounds,
+          scale: 1,
+          padding: 16,
+          backgroundColor: bgColor,
+          imageElements: imageElsRef.current,
+          videoElements: videoElsRef.current,
+          resolveImageSrc: (imgItem) => imgItem.source.kind === "embedded" ? embeddedBlobsRef.current[imgItem.source.attachmentId]?.blobUrl : hostBridge.buildLibraryMediaUrl("source", imgItem.source.assetId)
+        });
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (!blob) throw new Error("PNG encoding failed");
+        let copied = false;
+        if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+          try {
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+            copied = true;
+          } catch {
+            copied = false;
+          }
+        }
+        if (!copied) {
+          const dataUrl = canvas.toDataURL("image/png");
+          hostBridge.copyImageToClipboard(dataUrl);
+        }
+        showToast(translate(localeRef.current, "renderCopiedToast"));
+      } catch (err) {
+        console.error("[SerpentBoard] renderImageToClipboard failed:", err);
+        showToast(translate(localeRef.current, "renderFailedToast"));
+      }
+    }, [selectedIds, showToast, theme]);
+    const visibleItems = (0, import_react15.useMemo)(
+      () => getVisibleBoardItems(items, collapsedFrameIds).map(
+        (item) => item.kind === "frame" && collapsedFrameIds.has(item.id) ? { ...item, h: getFrameDisplayHeight(item, true) } : item
+      ),
+      [collapsedFrameIds, items]
     );
-    const singleMediaItem = (0, import_react12.useMemo)(() => {
+    visibleItemsRef.current = visibleItems;
+    const selectedItems = (0, import_react15.useMemo)(
+      () => visibleItems.filter((it) => selectedIds.has(it.id)),
+      [selectedIds, visibleItems]
+    );
+    const applyVisibleLayout = (0, import_react15.useCallback)((layout, activeIds) => {
+      const visibleIds = new Set(visibleItems.map((item) => item.id));
+      const visibleSelection = new Set([...activeIds].filter((id) => visibleIds.has(id)));
+      if (activeIds.size > 0 && visibleSelection.size === 0) return items;
+      const laidOutItems = layout(visibleItems, visibleSelection);
+      const laidOutById = new Map(laidOutItems.map((item) => [item.id, item]));
+      const movedCollapsedFrameMembers = /* @__PURE__ */ new Map();
+      for (const original of items) {
+        if (original.kind !== "frame" || !collapsedFrameIds.has(original.id)) continue;
+        const laidOut = laidOutById.get(original.id);
+        if (laidOut?.kind !== "frame") continue;
+        const dx = laidOut.x - original.x;
+        const dy = laidOut.y - original.y;
+        if (dx === 0 && dy === 0) continue;
+        for (const memberId of getFrameMemberIds(items, original.id)) {
+          const previous = movedCollapsedFrameMembers.get(memberId) ?? { dx: 0, dy: 0 };
+          movedCollapsedFrameMembers.set(memberId, { dx: previous.dx + dx, dy: previous.dy + dy });
+        }
+      }
+      return items.map((original) => {
+        const laidOut = laidOutById.get(original.id);
+        if (!laidOut) {
+          const memberDelta = movedCollapsedFrameMembers.get(original.id);
+          return memberDelta ? moveItemBy(original, memberDelta.dx, memberDelta.dy) : original;
+        }
+        if (laidOut.kind === "frame" && collapsedFrameIds.has(laidOut.id) && original.kind === "frame") {
+          return { ...laidOut, h: original.h };
+        }
+        return laidOut;
+      });
+    }, [collapsedFrameIds, items, visibleItems]);
+    const singleMediaItem = (0, import_react15.useMemo)(() => {
       if (selectedItems.length !== 1) return null;
       const first = selectedItems[0];
       if (!first || first.kind !== "image" && first.kind !== "video" && first.kind !== "audio") return null;
       return first;
     }, [selectedItems]);
-    const singleLinkedAsset = (0, import_react12.useMemo)(() => {
+    const singleLinkedAsset = (0, import_react15.useMemo)(() => {
       if (!singleMediaItem || singleMediaItem.source.kind !== "asset") return null;
       return linkedAssets[singleMediaItem.source.assetId] ?? null;
     }, [linkedAssets, singleMediaItem]);
-    const singleEmbeddedItem = (0, import_react12.useMemo)(() => {
+    const singleEmbeddedItem = (0, import_react15.useMemo)(() => {
       if (!singleMediaItem || singleMediaItem.source.kind !== "embedded") return null;
       return singleMediaItem;
     }, [singleMediaItem]);
-    const visibleMediaWorld = (0, import_react12.useMemo)(() => {
+    const visibleMediaWorld = (0, import_react15.useMemo)(() => {
       const marginWorld = 400 / Math.max(0.1, viewport.zoom);
       const minX = -viewport.x / viewport.zoom - marginWorld;
       const minY = -viewport.y / viewport.zoom - marginWorld;
@@ -23631,24 +24768,106 @@
         height
       };
     }, [stageSize.height, stageSize.width, viewport.x, viewport.y, viewport.zoom]);
-    const frames = (0, import_react12.useMemo)(
-      () => items.filter((it) => it.kind === "frame"),
-      [items]
+    const frames = (0, import_react15.useMemo)(
+      () => visibleItems.filter((it) => it.kind === "frame"),
+      [visibleItems]
     );
-    const mediaItems = (0, import_react12.useMemo)(
-      () => items.filter((it) => {
+    const mediaItems = (0, import_react15.useMemo)(
+      () => visibleItems.filter((it) => {
         if (it.hidden || it.kind !== "image" && it.kind !== "video" && it.kind !== "audio") return false;
         if (selectedIds.has(it.id)) return true;
         return rectsIntersect(visibleMediaWorld, getItemBounds(it));
       }),
-      [items, selectedIds, visibleMediaWorld]
+      [selectedIds, visibleItems, visibleMediaWorld]
     );
-    const annotationItems = (0, import_react12.useMemo)(
-      () => items.filter((it) => it.kind === "sticky" || it.kind === "text" || it.kind === "pin" || it.kind === "swatch" || it.kind === "frame"),
-      [items]
+    const annotationItems = (0, import_react15.useMemo)(
+      () => visibleItems.filter((it) => it.kind === "sticky" || it.kind === "text" || it.kind === "pin" || it.kind === "swatch" || it.kind === "frame"),
+      [visibleItems]
     );
+    const searchableAssetIds = (0, import_react15.useMemo)(() => [...new Set(items.flatMap(
+      (item) => (item.kind === "image" || item.kind === "video" || item.kind === "audio") && item.source.kind === "asset" ? [item.source.assetId] : []
+    ))], [items]);
+    (0, import_react15.useEffect)(() => {
+      if (!boardSearchOpen) return;
+      let cancelled = false;
+      void Promise.all(searchableAssetIds.map(async (assetId) => {
+        try {
+          const result = await hostBridge.invokeCommand("board.get-asset-meta", { assetId });
+          const asset = result.asset ?? linkedAssets[assetId];
+          return [assetId, {
+            displayName: asset?.displayName ?? assetId,
+            tags: result.metadata.tags?.map((tag) => tag.name) ?? []
+          }];
+        } catch {
+          const asset = linkedAssets[assetId];
+          return [assetId, { displayName: asset?.displayName ?? assetId, tags: [] }];
+        }
+      })).then((entries) => {
+        if (!cancelled) setBoardSearchMetadata(Object.fromEntries(entries));
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [boardSearchOpen, linkedAssets, searchableAssetIds]);
+    const toggleFrameCollapsed = (0, import_react15.useCallback)((frameId) => {
+      const wasCollapsed = collapsedFrameIds.has(frameId);
+      setCollapsedFrameIds((previous) => {
+        const next = toggleCollapsedFrame(previous, frameId);
+        return next;
+      });
+      if (!wasCollapsed) {
+        const memberIds = new Set(getFrameMemberIds(itemsRef.current, frameId));
+        setSelectedIds((selected) => new Set([...selected].filter((id) => !memberIds.has(id))));
+      }
+    }, [collapsedFrameIds]);
+    const navigateToBoardItem = (0, import_react15.useCallback)((itemId) => {
+      const item = itemsRef.current.find((candidate) => candidate.id === itemId);
+      if (!item) return;
+      const ancestorFrameIds = [...collapsedFrameIds].filter(
+        (frameId) => getFrameMemberIds(itemsRef.current, frameId).includes(itemId)
+      );
+      if (ancestorFrameIds.length > 0) {
+        setCollapsedFrameIds((previous) => {
+          const next = new Set(previous);
+          ancestorFrameIds.forEach((frameId) => next.delete(frameId));
+          return next;
+        });
+      }
+      setSelectedIds(/* @__PURE__ */ new Set([itemId]));
+      const displayItem = item.kind === "frame" && collapsedFrameIds.has(item.id) ? { ...item, h: getFrameDisplayHeight(item, true) } : item;
+      const bounds = getItemBounds(displayItem);
+      setViewport((current) => ({
+        ...current,
+        x: stageSize.width / 2 - (bounds.minX + bounds.maxX) / 2 * current.zoom,
+        y: stageSize.height / 2 - (bounds.minY + bounds.maxY) / 2 * current.zoom
+      }));
+    }, [collapsedFrameIds, stageSize.height, stageSize.width]);
+    const dynamicMediaCount = (0, import_react15.useMemo)(() => visibleItems.filter(
+      (item) => item.kind === "video" || item.kind === "image" && isGifMediaItem(item, item.source.kind === "asset" ? linkedAssets[item.source.assetId] : void 0)
+    ).length, [linkedAssets, visibleItems]);
+    const toggleDynamicMedia = (0, import_react15.useCallback)(() => {
+      if (!dynamicMediaPaused) {
+        setResumeDynamicVideoIds(new Set([...videoElsRef.current.entries()].filter(([, video]) => !video.paused).map(([id]) => id)));
+        setDynamicMediaPaused(true);
+      } else {
+        setDynamicMediaPaused(false);
+      }
+    }, [dynamicMediaPaused]);
+    const markDynamicVideoResumed = (0, import_react15.useCallback)((id) => {
+      setResumeDynamicVideoIds((previous) => {
+        if (!previous.has(id)) return previous;
+        const next = new Set(previous);
+        next.delete(id);
+        return next;
+      });
+    }, []);
+    const missingAssetItems = (0, import_react15.useMemo)(() => items.filter((item) => {
+      if (item.kind !== "image" && item.kind !== "video" && item.kind !== "audio" || item.source.kind !== "asset") return false;
+      const asset = linkedAssets[item.source.assetId];
+      return !asset || Boolean(asset.deletedAt) || asset.availability === "missing";
+    }), [items, linkedAssets]);
     const isSidebarMode = mountInfo?.viewType !== "format-viewer";
-    const commandPaletteActions = (0, import_react12.useMemo)(() => [
+    const commandPaletteActions = (0, import_react15.useMemo)(() => [
       {
         id: "open-library",
         label: translate(locale, "toggleLibraryDrawer"),
@@ -23672,7 +24891,13 @@
         id: "export-board",
         label: translate(locale, "exportBoard"),
         icon: "export",
-        run: () => setExportModalOpen(true)
+        run: () => void renderImageToClipboard()
+      },
+      {
+        id: "board-search",
+        label: translate(locale, "boardFind"),
+        icon: "search",
+        run: () => setBoardSearchOpen(true)
       },
       {
         id: "fit-all",
@@ -23680,7 +24905,7 @@
         shortcut: "\u21E71",
         icon: "search",
         run: () => {
-          const b = getCombinedBounds(itemsRef.current);
+          const b = getCombinedBounds(visibleItemsRef.current);
           if (b) setViewport(fitBoundsInViewport(b, stageSize.width, stageSize.height));
         }
       },
@@ -23700,6 +24925,8 @@
           const order = ["dots", "grid", "none"];
           const next = order[(order.indexOf(boardDocRef.current.background.pattern) + 1) % order.length];
           setBoardDoc({ ...boardDocRef.current, background: { ...boardDocRef.current.background, pattern: next } });
+          editVersionRef.current += 1;
+          setUndoToast(null);
           setSaveState("dirty");
         }
       },
@@ -23734,26 +24961,78 @@
         icon: "frame",
         run: () => selectTool("frame")
       }
-    ], [hideUi, locale, saveBoard, selectTool, stageSize.height, stageSize.width]);
-    const contextMenuEntries = (0, import_react12.useMemo)(() => {
+    ], [hideUi, locale, renderImageToClipboard, saveBoard, selectTool, stageSize.height, stageSize.width]);
+    const contextMenuEntries = (0, import_react15.useMemo)(() => {
       if (!contextMenu || !boardDoc) return [];
       const activeIds = contextMenu.nodeId && !selectedIds.has(contextMenu.nodeId) ? /* @__PURE__ */ new Set([contextMenu.nodeId]) : selectedIds;
-      const sel = items.filter((it) => activeIds.has(it.id));
+      const sel = visibleItems.filter((it) => activeIds.has(it.id));
       if (sel.length > 0) {
         const entries = [];
+        entries.push(
+          {
+            id: "ctx-copy",
+            label: translate(locale, "copyAction"),
+            shortcut: IS_MAC ? "\u2318C" : "Ctrl+C",
+            icon: "library",
+            onSelect: () => copySelectedToInternalClipboard(activeIds)
+          },
+          {
+            id: "ctx-duplicate",
+            label: translate(locale, "duplicateAction"),
+            shortcut: IS_MAC ? "\u2318D" : "Ctrl+D",
+            icon: "grid-arrange",
+            onSelect: () => {
+              if (copySelectedToInternalClipboard(activeIds)) pasteInternalClipboard(contextMenu.world);
+            }
+          },
+          {
+            id: "ctx-cut",
+            label: translate(locale, "cutAction"),
+            shortcut: IS_MAC ? "\u2318X" : "Ctrl+X",
+            icon: "trash",
+            onSelect: () => {
+              cutSelectedToInternalClipboard(activeIds);
+            },
+            disabled: !sel.some((item) => !item.locked)
+          },
+          {
+            id: "ctx-paste-selection",
+            label: translate(locale, "pasteAction"),
+            shortcut: IS_MAC ? "\u2318V" : "Ctrl+V",
+            icon: "library",
+            onSelect: () => {
+              void handleHostPaste(contextMenu.world).then((handled) => {
+                if (!handled) pasteInternalClipboard(contextMenu.world);
+              });
+            }
+          },
+          {
+            id: "ctx-render-selection",
+            label: translate(locale, "renderSelection"),
+            icon: "export",
+            onSelect: () => void renderImageToClipboard(sel)
+          },
+          { id: "sep-clipboard", kind: "separator" }
+        );
         if (sel.length >= 2) {
+          const scalableMediaCount = sel.filter(
+            (item) => !item.locked && !item.hidden && (item.kind === "image" || item.kind === "video") && Number.isFinite(item.w) && Number.isFinite(item.h) && item.w > 0 && item.h > 0
+          ).length;
+          const embeddedSelected = sel.filter(
+            (item) => (item.kind === "image" || item.kind === "video" || item.kind === "audio") && item.source.kind === "embedded"
+          );
           entries.push(
             {
               id: "ctx-grid",
               label: translate(locale, "autoArrangeGrid"),
               icon: "grid-arrange",
-              onSelect: () => commitItems(arrangeItemsAuto(items, activeIds, "grid"), true)
+              onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => arrangeItemsAuto(layoutItems, layoutIds, "grid"), activeIds))
             },
             {
               id: "ctx-masonry",
               label: translate(locale, "autoArrangeMasonry"),
               icon: "masonry",
-              onSelect: () => commitItems(arrangeItemsAuto(items, activeIds, "masonry"), true)
+              onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => arrangeItemsAuto(layoutItems, layoutIds, "masonry"), activeIds))
             },
             {
               id: "ctx-create-region",
@@ -23764,40 +25043,59 @@
             },
             { id: "sep-arrange", kind: "separator" },
             {
-              id: "ctx-align-row",
-              kind: "custom",
-              render: () => /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "sb-ctx-align-row", title: translate(locale, "alignGroupLabel"), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { className: "sb-icon-btn sb-icon-btn--sm", onClick: () => {
-                  commitItems(alignItems(items, activeIds, "left"), true);
-                  setContextMenu(null);
-                }, title: translate(locale, "alignLeft"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "align-left", size: 14 }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { className: "sb-icon-btn sb-icon-btn--sm", onClick: () => {
-                  commitItems(alignItems(items, activeIds, "center"), true);
-                  setContextMenu(null);
-                }, title: translate(locale, "alignCenter"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "align-center", size: 14 }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { className: "sb-icon-btn sb-icon-btn--sm", onClick: () => {
-                  commitItems(alignItems(items, activeIds, "right"), true);
-                  setContextMenu(null);
-                }, title: translate(locale, "alignRight"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "align-right", size: 14 }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { className: "sb-icon-btn sb-icon-btn--sm", onClick: () => {
-                  commitItems(alignItems(items, activeIds, "top"), true);
-                  setContextMenu(null);
-                }, title: translate(locale, "alignTop"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "align-top", size: 14 }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { className: "sb-icon-btn sb-icon-btn--sm", onClick: () => {
-                  commitItems(alignItems(items, activeIds, "middle"), true);
-                  setContextMenu(null);
-                }, title: translate(locale, "alignMiddle"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "align-middle", size: 14 }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("button", { className: "sb-icon-btn sb-icon-btn--sm", onClick: () => {
-                  commitItems(alignItems(items, activeIds, "bottom"), true);
-                  setContextMenu(null);
-                }, title: translate(locale, "alignBottom"), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "align-bottom", size: 14 }) })
-              ] })
+              id: "ctx-align-submenu",
+              kind: "submenu",
+              label: translate(locale, "alignGroupLabel"),
+              icon: "align-left",
+              children: [
+                { id: "ctx-align-left", label: translate(locale, "alignLeft"), icon: "align-left", onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, "left"), activeIds), true) },
+                { id: "ctx-align-center", label: translate(locale, "alignCenter"), icon: "align-center", onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, "center"), activeIds), true) },
+                { id: "ctx-align-right", label: translate(locale, "alignRight"), icon: "align-right", onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, "right"), activeIds), true) },
+                { id: "ctx-align-top", label: translate(locale, "alignTop"), icon: "align-top", onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, "top"), activeIds), true) },
+                { id: "ctx-align-middle", label: translate(locale, "alignMiddle"), icon: "align-middle", onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, "middle"), activeIds), true) },
+                { id: "ctx-align-bottom", label: translate(locale, "alignBottom"), icon: "align-bottom", onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, "bottom"), activeIds), true) },
+                { id: "sep-align-dist", kind: "separator" },
+                { id: "ctx-distribute-h", label: translate(locale, "distributeH"), icon: "dist-h", onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => distributeItems(layoutItems, layoutIds, "horizontal"), activeIds)) },
+                { id: "ctx-distribute-v", label: translate(locale, "distributeV"), icon: "dist-v", onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => distributeItems(layoutItems, layoutIds, "vertical"), activeIds)) },
+                { id: "sep-align-scale", kind: "separator" },
+                { id: "ctx-scale-width", label: translate(locale, "uniformWidth"), onSelect: () => {
+                  const next = scaleMediaItemsUniform(items, activeIds, "width");
+                  if (next.some((item, index) => item !== items[index])) commitItems(next, true);
+                }, disabled: scalableMediaCount < 2 },
+                { id: "ctx-scale-height", label: translate(locale, "uniformHeight"), onSelect: () => {
+                  const next = scaleMediaItemsUniform(items, activeIds, "height");
+                  if (next.some((item, index) => item !== items[index])) commitItems(next, true);
+                }, disabled: scalableMediaCount < 2 },
+                { id: "ctx-scale-area", label: translate(locale, "uniformArea"), onSelect: () => {
+                  const next = scaleMediaItemsUniform(items, activeIds, "area");
+                  if (next.some((item, index) => item !== items[index])) commitItems(next, true);
+                }, disabled: scalableMediaCount < 2 }
+              ]
             },
             { id: "sep-align", kind: "separator" }
           );
+          if (embeddedSelected.length > 1) {
+            entries.push({
+              id: "ctx-batch-save-embedded",
+              label: translate(locale, "batchSaveToLibrary", { count: embeddedSelected.length }),
+              icon: "library",
+              onSelect: () => void handleBatchSaveEmbeddedToLibrary(embeddedSelected)
+            });
+          }
         }
         if (sel.length === 1) {
           const single = sel[0];
+          if (single.kind === "frame") {
+            const memberIds = new Set(getFrameMemberIds(items, single.id));
+            const frameItems = items.filter((item) => item.id === single.id || memberIds.has(item.id));
+            const storedFrame = items.find((item) => item.kind === "frame" && item.id === single.id) ?? single;
+            entries.push({
+              id: "ctx-render-frame",
+              label: translate(locale, "renderFrame"),
+              icon: "export",
+              onSelect: () => void renderImageToClipboard(frameItems, getItemBounds(storedFrame))
+            });
+          }
           if (single.kind === "image") {
             entries.push(
               {
@@ -23853,6 +25151,26 @@
           }
           if (entries.length > 0) entries.push({ id: "sep-single", kind: "separator" });
         }
+        const movedUp = moveSelectedOneLayer(items, activeIds, "up");
+        const movedDown = moveSelectedOneLayer(items, activeIds, "down");
+        entries.push(
+          {
+            id: "ctx-layer-up",
+            label: translate(locale, "layerUpOne"),
+            shortcut: "Alt+\u2191",
+            icon: "bring-front",
+            disabled: movedUp.every((item, index) => item === items[index]),
+            onSelect: () => commitItems(movedUp, true)
+          },
+          {
+            id: "ctx-layer-down",
+            label: translate(locale, "layerDownOne"),
+            shortcut: "Alt+\u2193",
+            icon: "send-back",
+            disabled: movedDown.every((item, index) => item === items[index]),
+            onSelect: () => commitItems(movedDown, true)
+          }
+        );
         const allLocked = sel.every((it) => it.locked);
         const hasUnlocked = sel.some((it) => !it.locked);
         entries.push(
@@ -23882,9 +25200,12 @@
               icon: "trash",
               danger: true,
               onSelect: () => {
-                const remaining = items.filter((it) => !activeIds.has(it.id) || it.locked);
+                const deletedItems = items.filter((it) => activeIds.has(it.id) && !it.locked);
+                const deletedIds = new Set(deletedItems.map((it) => it.id));
+                const remaining = items.filter((it) => !deletedIds.has(it.id));
                 if (remaining.length !== items.length) {
                   commitItems(remaining, true);
+                  showActionUndo("undoDeleteMessage", deletedItems);
                 }
                 setSelectedIds(/* @__PURE__ */ new Set());
               }
@@ -23901,28 +25222,16 @@
           shortcut: IS_MAC ? "\u2318V" : "Ctrl+V",
           icon: "library",
           onSelect: () => {
-            void hostBridge.invokeCommand("board.paste-clipboard").then(async (clip) => {
-              const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(",") || null;
-              const internal = internalClipboardRef.current;
-              if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-                pasteInternalClipboard(menuPasteWorld);
-                return;
-              }
-              if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets, menuPasteWorld);
-                showToast(translate(locale, "pasteAssetsToast", { count: clip.assets.length }));
-              } else {
-                const converted = externalClipboardFilesToFiles(clip.externalFiles);
-                if (converted.length > 0) {
-                  await insertExternalFiles(converted, menuPasteWorld);
-                } else {
-                  pasteInternalClipboard(menuPasteWorld);
-                }
-              }
-            }).catch(() => {
-              pasteInternalClipboard(menuPasteWorld);
+            void handleHostPaste(menuPasteWorld).then((handled) => {
+              if (!handled) pasteInternalClipboard(menuPasteWorld);
             });
           }
+        },
+        {
+          id: "ctx-board-search",
+          label: translate(locale, "boardFind"),
+          icon: "search",
+          onSelect: () => setBoardSearchOpen(true)
         },
         {
           id: "ctx-cmd",
@@ -23936,7 +25245,7 @@
           label: translate(locale, "fitAll"),
           icon: "search",
           onSelect: () => {
-            const b = getCombinedBounds(items);
+            const b = getCombinedBounds(visibleItems);
             if (b) setViewport(fitBoundsInViewport(b, stageSize.width, stageSize.height));
           }
         },
@@ -23951,7 +25260,7 @@
           id: "ctx-export",
           label: translate(locale, "exportBoard"),
           icon: "export",
-          onSelect: () => setExportModalOpen(true)
+          onSelect: () => void renderImageToClipboard()
         },
         { id: "sep-sidebar", kind: "separator" },
         {
@@ -23963,98 +25272,120 @@
         }
       ];
     }, [
+      applyVisibleLayout,
       boardDoc,
+      commitAutoArrange,
       commitItems,
+      copySelectedToInternalClipboard,
       contextMenu,
       croppingId,
+      cutSelectedToInternalClipboard,
       handleExtractPalette,
+      handleBatchSaveEmbeddedToLibrary,
+      handleHostPaste,
       handleSaveEmbeddedToLibrary,
-      insertExternalFiles,
-      insertLinkedAssets,
       items,
       locale,
       pasteInternalClipboard,
+      renderImageToClipboard,
       selectedIds,
+      showActionUndo,
       showToast,
       stageSize.height,
       stageSize.width,
-      updateItem
+      updateItem,
+      visibleItems
     ]);
-    return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "sb-root", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("header", { className: "sb-topbar", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "sb-topbar-left", children: [
-          isSidebarMode && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(HoverTipHost, { children: /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("div", { className: "sb-root", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("header", { className: "sb-topbar", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("div", { className: "sb-topbar-left", children: [
+          isSidebarMode && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               "aria-label": translate(locale, "toggleSidebar"),
               className: `sb-icon-btn${sidebarOpen ? " is-active" : ""}`,
+              "data-hover-tip": translate(locale, "toggleSidebar"),
               onClick: () => setSidebarOpen((v) => !v),
-              title: translate(locale, "toggleSidebar"),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "sidebar", size: 15 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "sidebar", size: 15 })
             }
           ),
-          (boardDoc || !isSidebarMode) && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "sb-brand", title: boardDoc?.title ?? translate(locale, "appName"), children: boardDoc?.title ?? translate(locale, "appName") }),
-          boardDoc && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(import_jsx_runtime15.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: `sb-save-status is-${saveState}`, children: saveState === "saving" ? translate(locale, "saving") : saveState === "dirty" ? translate(locale, "unsaved") : saveState === "error" ? translate(locale, "saveFailed") : translate(locale, "saved") }),
-            /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+          (boardDoc || !isSidebarMode) && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("span", { className: "sb-brand", title: boardDoc?.title ?? translate(locale, "appName"), children: boardDoc?.title ?? translate(locale, "appName") }),
+          boardDoc && /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(import_jsx_runtime20.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("span", { className: `sb-save-status is-${saveState}`, children: saveState === "saving" ? translate(locale, "saving") : saveState === "dirty" ? translate(locale, "unsaved") : saveState === "error" ? translate(locale, "saveFailed") : translate(locale, "saved") }),
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
               "button",
               {
                 "aria-label": translate(locale, "saveNow"),
-                className: `sb-mini-btn${saveState === "dirty" || saveState === "error" ? " is-active" : ""}`,
+                className: `sb-icon-btn${saveState === "dirty" || saveState === "error" ? " is-active" : ""}`,
                 disabled: saveState === "saving",
                 onClick: () => void saveBoard(),
-                title: translate(locale, "saveNow"),
+                "data-hover-tip": translate(locale, "saveNow"),
                 type: "button",
-                children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "save", size: 14 }),
-                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: translate(locale, "saveShort") })
-                ]
+                children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "save", size: 14 })
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+              BoardStatusControls,
+              {
+                countLabel: (count) => translate(locale, "boardItemCount", { count }),
+                dynamicMediaCount,
+                dynamicMediaPaused,
+                itemCount: items.length,
+                onToggleDynamicMedia: toggleDynamicMedia,
+                pauseAllLabel: translate(locale, "pauseAllMedia"),
+                resumeAllLabel: translate(locale, "resumeAllMedia"),
+                showCount: true,
+                showPlayback: false
               }
             )
           ] })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "sb-topbar-center", children: boardDoc && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(import_jsx_runtime15.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "sb-topbar-center", children: boardDoc && /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(import_jsx_runtime20.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               "aria-label": translate(locale, "undo"),
               className: "sb-icon-btn",
               disabled: history.past.length === 0,
               onClick: () => {
+                setUndoToast(null);
+                editVersionRef.current += 1;
                 setHistory((prev) => undoHistory(prev));
                 setSaveState("dirty");
               },
-              title: translate(locale, "undo"),
+              "data-hover-tip": translate(locale, "undo"),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "undo", size: 15 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "undo", size: 15 })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               "aria-label": translate(locale, "redo"),
               className: "sb-icon-btn",
               disabled: history.future.length === 0,
               onClick: () => {
+                setUndoToast(null);
+                editVersionRef.current += 1;
                 setHistory((prev) => redoHistory(prev));
                 setSaveState("dirty");
               },
-              title: translate(locale, "redo"),
+              "data-hover-tip": translate(locale, "redo"),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "redo", size: 15 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "redo", size: 15 })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "sb-sep" }),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("span", { className: "sb-sep" }),
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(
             "button",
             {
               className: "sb-mini-btn sb-zoom-btn",
               onClick: () => {
-                const b = getCombinedBounds(items);
+                const b = getCombinedBounds(visibleItems);
                 if (b) setViewport(fitBoundsInViewport(b, stageSize.width, stageSize.height));
               },
-              title: translate(locale, "fitAll"),
+              "data-hover-tip": translate(locale, "fitAll"),
               type: "button",
               children: [
                 Math.round(viewport.zoom * 100),
@@ -24062,18 +25393,18 @@
               ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               "aria-label": translate(locale, "snapGuides"),
               className: `sb-icon-btn${snapEnabled ? " is-active" : ""}`,
               onClick: () => setSnapEnabled((v) => !v),
-              title: translate(locale, "snapGuides"),
+              "data-hover-tip": translate(locale, "snapGuides"),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "magnet", size: 15 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "magnet", size: 15 })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               "aria-label": boardDoc.background.pattern === "dots" ? translate(locale, "gridDots") : boardDoc.background.pattern === "grid" ? translate(locale, "gridLines") : translate(locale, "gridNone"),
@@ -24083,11 +25414,13 @@
                 const order = ["dots", "grid", "none"];
                 const next = order[(order.indexOf(boardDoc.background.pattern) + 1) % order.length];
                 setBoardDoc({ ...boardDoc, background: { ...boardDoc.background, pattern: next } });
+                editVersionRef.current += 1;
+                setUndoToast(null);
                 setSaveState("dirty");
               },
-              title: boardDoc.background.pattern === "dots" ? translate(locale, "gridDots") : boardDoc.background.pattern === "grid" ? translate(locale, "gridLines") : translate(locale, "gridNone"),
+              "data-hover-tip": boardDoc.background.pattern === "dots" ? translate(locale, "gridDots") : boardDoc.background.pattern === "grid" ? translate(locale, "gridLines") : translate(locale, "gridNone"),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                 SbIcon,
                 {
                   name: boardDoc.background.pattern === "dots" ? "grid-dots" : boardDoc.background.pattern === "grid" ? "grid-lines" : "grid-none",
@@ -24096,51 +25429,112 @@
               )
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               "aria-label": translate(locale, "tabCommandTitle"),
-              className: `sb-mini-btn sb-cmd-trigger${commandPaletteOpen ? " is-active" : ""}`,
+              className: `sb-icon-btn sb-cmd-trigger${commandPaletteOpen ? " is-active" : ""}`,
               onClick: () => setCommandPaletteOpen((v) => !v),
-              title: translate(locale, "tabCommandTitle"),
+              "data-hover-tip": translate(locale, "tabCommandTitle"),
+              "data-hover-tip-shortcut": "Tab",
               type: "button",
-              children: [
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "command", size: 14 }),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("kbd", { className: "sb-kbd", children: "Tab" })
-              ]
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "command", size: 14 })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               "aria-label": translate(locale, hideUi ? "showUi" : "hideUi"),
               className: `sb-icon-btn${hideUi ? " is-active" : ""}`,
               onClick: () => setHideUi((v) => !v),
-              title: translate(locale, hideUi ? "showUi" : "hideUi"),
+              "data-hover-tip": translate(locale, hideUi ? "showUi" : "hideUi"),
               type: "button",
-              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: hideUi ? "eye-off" : "eye", size: 15 })
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: hideUi ? "eye-off" : "eye", size: 15 })
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+            "button",
+            {
+              "aria-label": translate(locale, "boardFind"),
+              className: `sb-icon-btn${boardSearchOpen ? " is-active" : ""}`,
+              "data-hover-tip": translate(locale, "boardFind"),
+              "data-hover-tip-shortcut": IS_MAC ? "\u2318F" : "Ctrl+F",
+              onClick: () => setBoardSearchOpen(true),
+              type: "button",
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "search", size: 15 })
+            }
+          ),
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+            BoardStatusControls,
+            {
+              countLabel: (count) => translate(locale, "boardItemCount", { count }),
+              dynamicMediaCount,
+              dynamicMediaPaused,
+              itemCount: items.length,
+              onToggleDynamicMedia: toggleDynamicMedia,
+              pauseAllLabel: translate(locale, "pauseAllMedia"),
+              resumeAllLabel: translate(locale, "resumeAllMedia"),
+              showCount: false,
+              showPlayback: true
             }
           )
         ] }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "sb-topbar-right", children: boardDoc && /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
-          "button",
-          {
-            className: `sb-mini-btn${libraryDrawerOpen ? " is-active" : ""}`,
-            onClick: () => {
-              setHideUi(false);
-              setLibraryDrawerOpen((v) => !v);
-            },
-            title: translate(locale, "toggleLibraryDrawer"),
-            type: "button",
-            children: [
-              /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "library", size: 14 }),
-              /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { children: translate(locale, "toggleLibraryDrawer") })
-            ]
-          }
-        ) })
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("div", { className: "sb-topbar-right", children: [
+          boardDoc && /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(import_jsx_runtime20.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+              "button",
+              {
+                "aria-label": translate(locale, selectedIds.size > 0 ? "renderImageSelected" : "renderImageBoard"),
+                className: "sb-icon-btn",
+                "data-hover-tip": translate(locale, selectedIds.size > 0 ? "renderImageSelected" : "renderImageBoard"),
+                onClick: () => void renderImageToClipboard(),
+                type: "button",
+                children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "export", size: 14 })
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(
+              "button",
+              {
+                className: `sb-mini-btn${libraryDrawerOpen ? " is-active" : ""}`,
+                "data-hover-tip": translate(locale, "toggleLibraryDrawer"),
+                onClick: () => {
+                  setHideUi(false);
+                  setLibraryDrawerOpen((v) => !v);
+                },
+                type: "button",
+                children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "library", size: 14 }),
+                  /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("span", { children: translate(locale, "toggleLibraryDrawer") })
+                ]
+              }
+            ),
+            /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+              MissingAssetCountChip,
+              {
+                count: missingAssetItems.length,
+                label: (count) => translate(locale, "missingCount", { count }),
+                onJumpToFirst: () => {
+                  const item = missingAssetItems[0];
+                  if (item) navigateToBoardItem(item.id);
+                }
+              }
+            )
+          ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+            "button",
+            {
+              "aria-label": translate(locale, "boardSettings"),
+              className: "sb-icon-btn",
+              "data-hover-tip": translate(locale, "boardSettings"),
+              onClick: () => hostBridge.openPluginSettings(),
+              type: "button",
+              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "settings", size: 15 })
+            }
+          )
+        ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "sb-body", children: [
-        isSidebarMode && sidebarOpen && !hideUi && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("div", { className: "sb-body", children: [
+        isSidebarMode && sidebarOpen && !hideUi && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
           BoardSidebarHub,
           {
             activeBoardId: activeBoardAsset?.assetId ?? null,
@@ -24156,10 +25550,11 @@
             onSelectBoard: (board) => requestOpenBoard(board.assetId)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(
           "main",
           {
             className: `sb-stage is-pattern-${boardDoc?.background.pattern ?? "dots"} is-tool-${activeTool}${isDrawingTool ? " is-drawing-tool" : ""}${spaceHeld || activeTool === "hand" ? " is-panning" : ""}`,
+            "data-alt-duplicate": boardDoc && altHeld && !spaceHeld && activeTool === "select" ? "true" : void 0,
             onContextMenu: (e) => {
               if (!boardDoc || !stageRef.current) return;
               e.preventDefault();
@@ -24193,7 +25588,7 @@
               if (asset || externalCount > 0) {
                 const snapped = computeSnappedDropPlacement({
                   origin: world,
-                  otherItems: itemsRef.current,
+                  otherItems: visibleItemsRef.current,
                   thresholdWorld: 8 / viewportRef.current.zoom,
                   snapEnabled,
                   asset,
@@ -24217,6 +25612,8 @@
               pointerStagePosRef.current = { x: sx, y: sy };
               if (e.shiftKey && !shiftHeld) setShiftHeld(true);
               else if (!e.shiftKey && shiftHeld) setShiftHeld(false);
+              if (e.altKey && !altHeld) setAltHeld(true);
+              else if (!e.altKey && altHeld) setAltHeld(false);
               if (e.shiftKey && (activeTool === "pen" || activeTool === "highlighter") && lastBrushAnchorRef.current?.tool === activeTool) {
                 setHoverWorldPos(screenToWorld(viewportRef.current, sx, sy));
               } else if (hoverWorldPos !== null) {
@@ -24250,12 +25647,13 @@
               return {
                 backgroundPosition: `${viewport.x}px ${viewport.y}px`,
                 backgroundSize: `${scaledGridSize}px ${scaledGridSize}px`,
-                ...stageCursor ? { cursor: stageCursor } : {}
+                ...stageCursor ? { cursor: stageCursor } : {},
+                ...boardDoc && altHeld && !spaceHeld && activeTool === "select" ? { "--sb-dup-cursor": buildDuplicateCursor() } : {}
               };
             })(),
             children: [
-              loadingBoard ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "sb-empty-stage", children: translate(locale, "loadingBoard") }) : !boardDoc ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "sb-empty-stage", children: translate(locale, "openBoardHint") }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(import_jsx_runtime15.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+              loadingBoard ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "sb-empty-stage", children: translate(locale, "loadingBoard") }) : !boardDoc ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "sb-empty-stage", children: translate(locale, "openBoardHint") }) : /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(import_jsx_runtime20.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(
                   "div",
                   {
                     className: "sb-world",
@@ -24264,9 +25662,11 @@
                       "--sb-zoom": viewport.zoom
                     },
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                      /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                         AnnotationNodes,
                         {
+                          allItems: items,
+                          collapsedFrameIds,
                           editingId: editingNodeId,
                           items: annotationItems,
                           locale,
@@ -24278,6 +25678,7 @@
                           },
                           onPointerDownNode: handleNodePointerDown,
                           onStartResize: handleStartResize,
+                          onToggleFrameCollapse: toggleFrameCollapsed,
                           onUpdateItem: (id, patch, commit) => updateItem(id, patch, commit),
                           selectedIds
                         }
@@ -24286,7 +25687,7 @@
                         const linked = item.source.kind === "asset" ? linkedAssets[item.source.assetId] : void 0;
                         const isAudio = item.kind === "audio" || item.kind === "image" && linked?.mediaType === "audio";
                         const isGif = item.kind === "image" && isGifMediaItem(item, linked);
-                        const gifPlaying = isGif && item.autoPlay !== false;
+                        const gifPlaying = isGif && item.autoPlay !== false && !dynamicMediaPaused;
                         const mediaKind = isAudio || item.kind === "video" || gifPlaying ? "source" : isGif ? "thumbnail" : Math.max(item.w, item.h) * viewport.zoom < 520 || linked && linked.mediaType !== "image" ? "thumbnail" : "preview";
                         const src = item.source.kind === "embedded" ? embeddedBlobs[item.source.attachmentId]?.blobUrl ?? "" : hostBridge.buildLibraryMediaUrl(mediaKind, item.source.assetId);
                         if (isAudio) {
@@ -24298,7 +25699,7 @@
                             playbackRate: 1,
                             durationMs: linked?.durationMs ?? void 0
                           };
-                          return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                          return /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                             AudioNode,
                             {
                               item: audioItem,
@@ -24321,9 +25722,10 @@
                             item.id
                           );
                         }
-                        return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                        return /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                           MediaNode,
                           {
+                            forcePaused: dynamicMediaPaused,
                             isCropping: croppingId === item.id,
                             item,
                             linkedAsset: linked,
@@ -24337,21 +25739,23 @@
                               }
                             },
                             onExtractVideoFrame: handleExtractVideoFrame,
+                            onGlobalResumeConsumed: markDynamicVideoResumed,
                             onPointerDownNode: handleNodePointerDown,
                             onStartResize: handleStartResize,
                             onUpdateItem: (id, patch, commit) => updateItem(id, patch, commit),
                             registerImageEl,
                             registerVideoEl,
+                            resumeAfterGlobalPause: resumeDynamicVideoIds.has(item.id),
                             selected: selectedIds.has(item.id),
                             src
                           },
                           item.id
                         );
                       }),
-                      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                      /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                         VectorLayer,
                         {
-                          allItems: items,
+                          allItems: visibleItems,
                           draftConnector,
                           draftFrame,
                           draftPolylineGuide: shiftHeld && hoverWorldPos && !draftStroke && (activeTool === "pen" || activeTool === "highlighter") && lastBrushAnchorRef.current?.tool === activeTool ? {
@@ -24382,7 +25786,7 @@
                               Math.max(bounds.width, bounds.height) * viewport.zoom < 520 ? "thumbnail" : "preview",
                               asset.assetId
                             );
-                            return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                            return /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                               "div",
                               {
                                 "aria-hidden": "true",
@@ -24394,7 +25798,7 @@
                                   height: bounds.height,
                                   zIndex: previewZ
                                 },
-                                children: thumbUrl ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("img", { alt: "", src: thumbUrl }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: asset.mediaType === "audio" ? "audio" : "image-fallback", size: 36 })
+                                children: thumbUrl ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("img", { alt: "", src: thumbUrl }) : /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: asset.mediaType === "audio" ? "audio" : "image-fallback", size: 36 })
                               },
                               `drop-prev-${asset.assetId}`
                             );
@@ -24403,7 +25807,7 @@
                         const count = Math.min(9, dragPreview.externalCount);
                         return Array.from({ length: count }, (_, idx) => {
                           const box = computeExternalFileBounds(count, idx, dragPreview.world, "image");
-                          return /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                          return /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                             "div",
                             {
                               "aria-hidden": "true",
@@ -24415,7 +25819,7 @@
                                 height: box.h,
                                 zIndex: previewZ
                               },
-                              children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "image-fallback", size: 36 })
+                              children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "image-fallback", size: 36 })
                             },
                             `drop-ext-${idx}`
                           );
@@ -24432,54 +25836,57 @@
                   const railTop = Math.max(8, Math.min(stageSize.height - 68, Math.round(topRight.y)));
                   const allLocked = selectedItems.every((it) => it.locked);
                   const hasUnlocked = selectedItems.some((it) => !it.locked);
-                  return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+                  return /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(
                     "div",
                     {
                       className: "sb-selection-rail",
                       onMouseDown: (e) => e.stopPropagation(),
                       style: { left: railLeft, top: railTop },
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                        /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                           "button",
                           {
                             "aria-label": translate(locale, allLocked ? "unlockLabel" : "lockLabel"),
                             className: `sb-icon-btn sb-icon-btn--sm${allLocked ? " is-active" : ""}`,
-                            "data-tip": translate(locale, allLocked ? "unlockLabel" : "lockLabel"),
+                            "data-hover-tip": translate(locale, allLocked ? "unlockLabel" : "lockLabel"),
                             onClick: () => {
                               commitItems(
                                 items.map((it) => selectedIds.has(it.id) ? { ...it, locked: !allLocked } : it),
                                 true
                               );
                             },
-                            title: translate(locale, allLocked ? "unlockLabel" : "lockLabel"),
                             type: "button",
-                            children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: allLocked ? "lock" : "unlock", size: 14 })
+                            children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: allLocked ? "lock" : "unlock", size: 14 })
                           }
                         ),
-                        hasUnlocked && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                        hasUnlocked && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                           "button",
                           {
                             "aria-label": translate(locale, "deleteSelected"),
                             className: "sb-icon-btn sb-icon-btn--sm is-danger",
-                            "data-tip": translate(locale, "deleteSelected"),
+                            "data-hover-tip": translate(locale, "deleteSelected"),
                             onClick: () => {
-                              const remaining = items.filter((it) => !selectedIds.has(it.id) || it.locked);
+                              const deletedItems = items.filter(
+                                (it) => selectedIds.has(it.id) && !it.locked && visibleItems.some((visible) => visible.id === it.id)
+                              );
+                              const deletedIds = new Set(deletedItems.map((it) => it.id));
+                              const remaining = items.filter((it) => !deletedIds.has(it.id));
                               if (remaining.length !== items.length) {
                                 commitItems(remaining, true);
+                                showActionUndo("undoDeleteMessage", deletedItems);
                               }
                               setSelectedIds(/* @__PURE__ */ new Set());
                             },
-                            title: translate(locale, "deleteSelected"),
                             type: "button",
-                            children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "trash", size: 14 })
+                            children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "trash", size: 14 })
                           }
                         )
                       ]
                     }
                   );
                 })(),
-                !hideUi && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(Toolbar, { activeTool, locale, onSelectTool: selectTool }),
-                !hideUi && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                !hideUi && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(Toolbar, { activeTool, locale, onSelectTool: selectTool }),
+                !hideUi && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                   PropertyBar,
                   {
                     activeTool,
@@ -24491,7 +25898,7 @@
                     lineEndHead,
                     lineStartHead,
                     locale,
-                    onAlign: (mode) => commitItems(alignItems(items, selectedIds, mode), true),
+                    onAlign: (mode) => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, mode), selectedIds), true),
                     onChangeEraserSize: setEraserSize,
                     onChangeFillColor: (c) => {
                       setFillColor(c);
@@ -24584,7 +25991,8 @@
                         if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
                       }
                     },
-                    onAutoArrange: (style) => commitItems(arrangeItemsAuto(items, selectedIds, style), true),
+                    onChangeTextBackground: (patch) => setTextBackground((previous) => ({ ...previous, ...patch })),
+                    onAutoArrange: (style) => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => arrangeItemsAuto(layoutItems, layoutIds, style), selectedIds)),
                     onExtractPalette: handleExtractPalette,
                     onToggleCrop: (id) => setCroppingId((cur) => cur === id ? null : id),
                     onUpdateSelected: (patch, commit = true) => {
@@ -24596,10 +26004,11 @@
                     stageSize,
                     strokeColor,
                     strokeWidth,
+                    textBackground,
                     textStyle
                   }
                 ),
-                !hideUi && (singleLinkedAsset || singleEmbeddedItem) && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                !hideUi && (singleLinkedAsset || singleEmbeddedItem) && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                   AssetMetaBar,
                   {
                     asset: singleLinkedAsset,
@@ -24621,13 +26030,13 @@
                     }
                   }
                 ),
-                !hideUi && items.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "sb-bottom-right", onMouseDown: (e) => e.stopPropagation(), children: showMinimap ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                !hideUi && items.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "sb-bottom-right", onMouseDown: (e) => e.stopPropagation(), children: showMinimap ? /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                   Minimap,
                   {
                     canvasHeight: stageSize.height,
                     canvasWidth: stageSize.width,
                     collapseTitle: translate(locale, "collapseLabel"),
-                    items,
+                    items: visibleItems,
                     onCollapse: () => setShowMinimap(false),
                     onJumpToWorld: (wx, wy) => {
                       setViewport((vp) => ({
@@ -24638,7 +26047,7 @@
                     },
                     viewport
                   }
-                ) : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                ) : /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                   "button",
                   {
                     "aria-label": translate(locale, "minimap"),
@@ -24646,10 +26055,10 @@
                     onClick: () => setShowMinimap(true),
                     title: translate(locale, "minimap"),
                     type: "button",
-                    children: /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(SbIcon, { name: "minimap", size: 14 })
+                    children: /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(SbIcon, { name: "minimap", size: 14 })
                   }
                 ) }),
-                contextMenu && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                contextMenu && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                   ContextMenu,
                   {
                     entries: contextMenuEntries,
@@ -24658,7 +26067,7 @@
                     y: contextMenu.y
                   }
                 ),
-                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+                /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
                   CommandPalette,
                   {
                     actions: commandPaletteActions,
@@ -24670,13 +26079,55 @@
                     },
                     open: commandPaletteOpen
                   }
+                ),
+                /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+                  BoardSearchPanel,
+                  {
+                    items,
+                    labels: {
+                      title: translate(locale, "boardFind"),
+                      placeholder: translate(locale, "boardFindPlaceholder"),
+                      sections: translate(locale, "boardSections"),
+                      results: translate(locale, "boardResults"),
+                      close: translate(locale, "cancel"),
+                      noSections: translate(locale, "boardNoSections"),
+                      noResults: translate(locale, "boardNoResults"),
+                      searchHint: translate(locale, "boardFindHint"),
+                      memberCount: (count) => translate(locale, "frameMemberCount", { count })
+                    },
+                    mediaMetadata: boardSearchMetadata,
+                    onClose: () => setBoardSearchOpen(false),
+                    onNavigate: navigateToBoardItem,
+                    open: boardSearchOpen
+                  }
+                ),
+                undoToast && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
+                  ActionUndoToast,
+                  {
+                    actionKey: undoToast.actionKey,
+                    affectedCount: undoToast.affectedCount,
+                    formatMessage: ({ affectedCount, outsideViewportCount }) => translate(locale, undoToast.messageKey, { count: affectedCount, outside: outsideViewportCount }),
+                    onDismiss: () => setUndoToast(null),
+                    onUndo: () => {
+                      setUndoToast(null);
+                      if (editVersionRef.current !== undoToast.editVersion) return;
+                      setHistory((previous) => {
+                        if (previous.past.length === 0) return previous;
+                        editVersionRef.current += 1;
+                        setSaveState("dirty");
+                        return undoHistory(previous);
+                      });
+                    },
+                    outsideViewportCount: undoToast.outsideViewportCount,
+                    undoLabel: translate(locale, "undoNow")
+                  }
                 )
               ] }),
-              toastMessage && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "sb-toast", role: "status", children: toastMessage })
+              toastMessage && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "sb-toast", role: "status", children: toastMessage })
             ]
           }
         ),
-        !hideUi && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+        !hideUi && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
           LibraryDrawer,
           {
             locale,
@@ -24690,26 +26141,13 @@
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
-        ExportModal,
-        {
-          defaultFolderId: activeBoardAsset?.managedFolderId ?? null,
-          folders,
-          frames,
-          hasSelection: selectedIds.size > 0,
-          locale,
-          onClose: () => setExportModalOpen(false),
-          onExport: handleExport,
-          open: exportModalOpen
-        }
-      ),
-      pendingBoardSwitch && /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("div", { className: "sb-modal-backdrop", onMouseDown: () => setPendingBoardSwitch(null), children: /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "sb-modal", onMouseDown: (e) => e.stopPropagation(), role: "dialog", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("h3", { children: translate(locale, "unsavedTitle") }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "sb-modal-msg", children: translate(locale, "unsavedMessage", {
+      pendingBoardSwitch && /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("div", { className: "sb-modal-backdrop", onMouseDown: () => setPendingBoardSwitch(null), children: /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("div", { className: "sb-modal", onMouseDown: (e) => e.stopPropagation(), role: "dialog", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("h3", { children: translate(locale, "unsavedTitle") }),
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsx)("p", { className: "sb-modal-msg", children: translate(locale, "unsavedMessage", {
           name: activeBoardAsset?.displayName ?? boardDoc?.title ?? translate(locale, "appName")
         }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "sb-modal-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)("div", { className: "sb-modal-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               className: "sb-mini-btn",
@@ -24718,7 +26156,7 @@
               children: translate(locale, "cancel")
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               className: "sb-mini-btn",
@@ -24731,7 +26169,7 @@
               children: translate(locale, "discardAction")
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
             "button",
             {
               className: "sb-primary-btn",
@@ -24750,12 +26188,12 @@
           )
         ] })
       ] }) })
-    ] });
+    ] }) });
   }
 
   // src/ui/main.tsx
-  var import_jsx_runtime16 = __toESM(require_jsx_runtime());
-  var BoardErrorBoundary = class extends import_react13.Component {
+  var import_jsx_runtime21 = __toESM(require_jsx_runtime());
+  var BoardErrorBoundary = class extends import_react16.Component {
     state = { hasError: false, message: "" };
     static getDerivedStateFromError(error) {
       return {
@@ -24769,10 +26207,10 @@
     render() {
       if (this.state.hasError) {
         const locale = resolveLocale();
-        return /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("div", { className: "sb-error-boundary", children: /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("div", { className: "sb-error-card", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("div", { className: "sb-error-title", children: translate(locale, "boardRenderError") }),
-          this.state.message && /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("div", { className: "sb-error-msg", children: this.state.message }),
-          /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+        return /* @__PURE__ */ (0, import_jsx_runtime21.jsx)("div", { className: "sb-error-boundary", children: /* @__PURE__ */ (0, import_jsx_runtime21.jsxs)("div", { className: "sb-error-card", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime21.jsx)("div", { className: "sb-error-title", children: translate(locale, "boardRenderError") }),
+          this.state.message && /* @__PURE__ */ (0, import_jsx_runtime21.jsx)("div", { className: "sb-error-msg", children: this.state.message }),
+          /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(
             "button",
             {
               className: "sb-primary-btn",
@@ -24788,7 +26226,7 @@
   };
   hostBridge.init();
   (0, import_client.createRoot)(document.getElementById("root")).render(
-    /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(import_react13.StrictMode, { children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(BoardErrorBoundary, { children: /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(App, {}) }) })
+    /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(import_react16.StrictMode, { children: /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(BoardErrorBoundary, { children: /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(App, {}) }) })
   );
 })();
 /*! Bundled license information:

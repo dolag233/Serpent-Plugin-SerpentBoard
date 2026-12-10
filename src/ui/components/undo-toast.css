@@ -1,0 +1,62 @@
+.sb-action-undo-toast {
+  position: fixed;
+  z-index: 10000;
+  top: 52px;
+  left: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: max-content;
+  max-width: min(720px, calc(100vw - 24px));
+  padding: 7px 9px 7px 13px;
+  border: 1px solid var(--sb-hairline);
+  border-radius: 10px;
+  background: var(--sb-overlay);
+  box-shadow: var(--sb-shadow);
+  color: var(--sb-text);
+  transform: translateX(-50%);
+  pointer-events: auto;
+}
+
+.sb-action-undo-toast__message {
+  min-width: 0;
+  color: var(--sb-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sb-action-undo-toast__undo {
+  display: inline-flex;
+  flex: 0 0 auto;
+  min-width: 32px;
+  min-height: 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 9px;
+  border: 1px solid var(--sb-control);
+  border-radius: 7px;
+  background: var(--sb-select);
+  color: var(--sb-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.sb-action-undo-toast__undo:hover {
+  background: var(--sb-hover);
+}
+
+.sb-action-undo-toast__undo:focus-visible {
+  outline: 2px solid var(--sb-accent);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .sb-action-undo-toast {
+    top: 48px;
+    align-items: flex-start;
+    gap: 6px;
+    padding-left: 9px;
+  }
+}

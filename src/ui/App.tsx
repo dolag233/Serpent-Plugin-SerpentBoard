@@ -11,10 +11,9 @@ import {
 
 import { hostBridge } from './bridge';
 import { extractDominantColorsFromImage } from './canvas/color';
-import { buildCircleCursor } from './canvas/cursors';
+import { buildCircleCursor, buildDuplicateCursor } from './canvas/cursors';
 import { eraseStrokesAlongSegment } from './canvas/erase';
 import {
-  exportBoardToSvgString,
   generateThumbnailPngBase64,
   renderBoardToCanvas,
 } from './canvas/export';
@@ -30,13 +29,19 @@ import {
   arrangeItemsAuto,
   computeResizeSnap,
   computeSnapDelta,
+  distributeItems,
   findNearestAnchorOnItems,
   moveItemBy,
   reorderZIndex,
   resolveAnchorPoint,
+  scaleMediaItemsUniform,
   type AlignMode,
   type SnapGuide,
 } from './canvas/layout';
+import { saveEmbeddedMediaSequentially, type EmbeddedMediaBoardItem } from './canvas/batch-embedded-save';
+import { getFrameDisplayHeight, getFrameMemberIds, getVisibleBoardItems, isBoardItemVisible, toggleCollapsedFrame } from './canvas/frame-collapse';
+import { moveSelectedOneLayer } from './canvas/layer-order';
+import type { BoardSearchMetadataIndex } from './canvas/board-search';
 import {
   computeArrowNudgeDelta,
   computeExternalFileBounds,
@@ -64,12 +69,16 @@ import { AnnotationNodes } from './components/AnnotationNodes';
 import { AssetMetaBar } from './components/AssetMetaBar';
 import { AudioNode } from './components/AudioNode';
 import { BoardSidebarHub } from './components/BoardSidebarHub';
+import { BoardSearchPanel } from './components/BoardSearchPanel';
+import { BoardStatusControls } from './components/BoardStatusControls';
+import { ActionUndoToast } from './components/ActionUndoToast';
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette';
 import { ContextMenu, type ContextMenuEntry } from './components/ContextMenu';
-import { ExportModal, type ExportOptions } from './components/ExportModal';
 import { SbIcon } from './components/Icons';
 import { LibraryDrawer } from './components/LibraryDrawer';
+import { HoverTipHost } from './components/HoverTipHost';
 import { MediaNode } from './components/MediaNode';
+import { MissingAssetCountChip } from './components/MissingAssetRepair';
 import { Minimap } from './components/Minimap';
 import { PropertyBar, type TextStyleValues } from './components/PropertyBar';
 import { Toolbar } from './components/Toolbar';
@@ -97,6 +106,13 @@ import type {
 } from './types';
 
 const IS_MAC = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
+const MAX_SAFE_EMBEDDED_RPC_BYTES = 20 * 1024 * 1024;
+const MAX_PLUGIN_JSON_RPC_BYTES = 30 * 1024 * 1024;
+const MAX_EXTERNAL_PASTE_FILES = 500;
+
+function getJsonUtf8ByteSize(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+}
 
 const TOOL_SHORTCUT_BY_CODE: Record<string, ToolId> = {
   KeyV: 'select',
@@ -155,6 +171,26 @@ function externalClipboardFilesToFiles(
     result.push(new File([bytes], f.fileName, { type: f.mimeType }));
   }
   return result;
+}
+
+function embeddedBase64ByteLength(value: string | undefined): number {
+  if (!value) return 0;
+  const base64 = value.replace(/=+$/, '');
+  return Math.floor(base64.length * 3 / 4);
+}
+
+function pendingEmbeddedByteSize(blobs: Readonly<Record<string, EmbeddedBlobEntry>>, items: readonly BoardItem[]): number {
+  const referencedIds = new Set(items.flatMap((item) =>
+    (item.kind === 'image' || item.kind === 'video' || item.kind === 'audio')
+    && item.source.kind === 'embedded'
+      ? [item.source.attachmentId]
+      : [],
+  ));
+  return Object.values(blobs).reduce((total, entry) =>
+    entry.isNew && referencedIds.has(entry.attachmentId) && Number.isFinite(entry.byteSize)
+      ? total + Math.max(0, entry.byteSize)
+      : total,
+  0);
 }
 
 function nextZ(items: readonly BoardItem[]): number {
@@ -226,6 +262,24 @@ function isPassiveMetaPatch(patch: Record<string, unknown>): boolean {
   return keys.every((k) => k === 'naturalWidth' || k === 'naturalHeight' || k === 'durationMs' || k === 'w' || k === 'h');
 }
 
+function importSkipReasonLabel(locale: Locale, reason: string): string {
+  switch (reason) {
+    case 'paste-limit': return translate(locale, 'importReasonLimit');
+    case 'unsupported-format': return translate(locale, 'importReasonUnsupported');
+    case 'not-a-file': return translate(locale, 'importReasonNotFile');
+    case 'empty-file': return translate(locale, 'importReasonEmpty');
+    case 'unreadable-file': return translate(locale, 'importReasonUnreadable');
+    case 'embedded-image-too-large':
+    case 'embedded-video-too-large':
+    case 'embedded-audio-too-large':
+    case 'embedded-transfer-too-large-for-memory':
+      return translate(locale, 'importReasonTooLarge');
+    case 'embedded-paste-budget-exceeded':
+      return translate(locale, 'importReasonAggregate');
+    default: return reason;
+  }
+}
+
 export function App() {
   const [mountInfo, setMountInfo] = useState<ViewMountInfo | null>(null);
   const [locale, setLocale] = useState<Locale>(() => resolveLocale());
@@ -235,12 +289,11 @@ export function App() {
   const [folders, setFolders] = useState<FolderSummary[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [libraryDrawerOpen, setLibraryDrawerOpen] = useState(false);
-  const [exportModalOpen, setExportModalOpen] = useState(false);
 
   const [settings, setSettings] = useState<PluginSettings>({
     showGrid: true,
     snapToGuides: true,
-    autoSaveIntervalMs: 0,
+    autoSaveOnEdit: false,
     pasteExternalAsLibraryAsset: false,
   });
 
@@ -273,6 +326,7 @@ export function App() {
     strokeColor: '#000000',
     strokeWidth: 0,
   });
+  const [textBackground, setTextBackground] = useState({ showBackground: false, backgroundColor: '#ffffff' });
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
   const [lineStartHead, setLineStartHead] = useState<LineEndStyle>('none');
   const [lineEndHead, setLineEndHead] = useState<LineEndStyle>('none');
@@ -286,9 +340,22 @@ export function App() {
     nodeId: string | null;
   } | null>(null);
   const [showMinimap, setShowMinimap] = useState(true);
+  const [collapsedFrameIds, setCollapsedFrameIds] = useState<Set<string>>(() => new Set());
+  const [boardSearchOpen, setBoardSearchOpen] = useState(false);
+  const [boardSearchMetadata, setBoardSearchMetadata] = useState<BoardSearchMetadataIndex>({});
+  const [undoToast, setUndoToast] = useState<{
+    actionKey: string;
+    affectedCount: number;
+    outsideViewportCount: number;
+    messageKey: 'undoDeleteMessage' | 'undoArrangeMessage';
+    editVersion: number;
+  } | null>(null);
+  const [dynamicMediaPaused, setDynamicMediaPaused] = useState(false);
+  const [resumeDynamicVideoIds, setResumeDynamicVideoIds] = useState<Set<string>>(() => new Set());
   const [snapEnabled, setSnapEnabled] = useState(true);
   const [pendingBoardSwitch, setPendingBoardSwitch] = useState<string | null>(null);
   const [shiftHeld, setShiftHeld] = useState(false);
+  const [altHeld, setAltHeld] = useState(false);
   const [hoverWorldPos, setHoverWorldPos] = useState<{ x: number; y: number } | null>(null);
   const [dragPreview, setDragPreview] = useState<{
     world: { x: number; y: number };
@@ -330,6 +397,7 @@ export function App() {
   const items = history.present;
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const visibleItemsRef = useRef<BoardItem[]>(items);
   const viewportRef = useRef(viewport);
   viewportRef.current = viewport;
   const boardDocRef = useRef(boardDoc);
@@ -350,7 +418,12 @@ export function App() {
   const draftTextIdRef = useRef<string | null>(null);
   const mountViewTypeRef = useRef<string | undefined>(undefined);
   const savingInFlightRef = useRef<Promise<boolean> | null>(null);
-  const internalClipboardRef = useRef<{ items: BoardItem[]; copiedAt: number; serpentSigAtCopy: string | null } | null>(null);
+  const internalClipboardRef = useRef<{
+    items: BoardItem[];
+    copiedAt: number;
+    serpentSigAtCopy: string | null;
+    copyToken: string;
+  } | null>(null);
   const pointerStagePosRef = useRef<{ x: number; y: number } | null>(null);
   const lastBrushAnchorRef = useRef<{ point: [number, number]; tool: 'pen' | 'highlighter' } | null>(null);
   const draggingLibraryAssetRef = useRef<AssetSummary | null>(null);
@@ -367,6 +440,37 @@ export function App() {
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
   }, []);
+
+  const showActionUndo = useCallback((
+    messageKey: 'undoDeleteMessage' | 'undoArrangeMessage',
+    affectedItems: readonly BoardItem[],
+  ) => {
+    if (affectedItems.length === 0) return;
+    const zoom = Math.max(0.1, viewportRef.current.zoom);
+    const worldViewport: WorldBounds = {
+      minX: -viewportRef.current.x / zoom,
+      minY: -viewportRef.current.y / zoom,
+      maxX: (-viewportRef.current.x + stageSize.width) / zoom,
+      maxY: (-viewportRef.current.y + stageSize.height) / zoom,
+      width: stageSize.width / zoom,
+      height: stageSize.height / zoom,
+    };
+    const currentItems = itemsRef.current;
+    const outsideViewportCount = affectedItems.filter((item) => {
+      if (!isBoardItemVisible(item, collapsedFrameIds, currentItems)) return false;
+      const displayItem = item.kind === 'frame' && collapsedFrameIds.has(item.id)
+        ? { ...item, h: getFrameDisplayHeight(item, true) }
+        : item;
+      return !rectsIntersect(worldViewport, getItemBounds(displayItem));
+    }).length;
+    setUndoToast({
+      actionKey: crypto.randomUUID(),
+      affectedCount: affectedItems.length,
+      outsideViewportCount,
+      messageKey,
+      editVersion: editVersionRef.current,
+    });
+  }, [collapsedFrameIds, stageSize.height, stageSize.width]);
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -405,6 +509,12 @@ export function App() {
     setLoadingBoard(true);
     setSelectedIds(new Set());
     setCroppingId(null);
+    setCollapsedFrameIds(new Set());
+    setBoardSearchOpen(false);
+    setBoardSearchMetadata({});
+    setUndoToast(null);
+    setDynamicMediaPaused(false);
+    setResumeDynamicVideoIds(new Set());
     lastBrushAnchorRef.current = null;
     try {
       const res = await hostBridge.invokeCommand<{
@@ -518,6 +628,15 @@ export function App() {
         void openBoard(state.assetId);
       }
     });
+    const refreshSettings = () => {
+      void hostBridge.invokeCommand<PluginSettings>('board.get-settings')
+        .then((s) => {
+          setSettings(s);
+          setSnapEnabled(s.snapToGuides);
+        })
+        .catch(() => undefined);
+    };
+
     const unsubMount = hostBridge.onMounted((info) => {
       mountViewTypeRef.current = info.viewType;
       setMountInfo(info);
@@ -526,12 +645,7 @@ export function App() {
         setSidebarOpen(false);
       }
 
-      void hostBridge.invokeCommand<PluginSettings>('board.get-settings')
-        .then((s) => {
-          setSettings(s);
-          setSnapEnabled(s.snapToGuides);
-        })
-        .catch(() => undefined);
+      refreshSettings();
 
       if (info.viewType === 'format-viewer' && info.state?.assetId) {
         void hostBridge.invokeCommand<{ folders: FolderSummary[] }>('board.list-folders')
@@ -547,7 +661,11 @@ export function App() {
       }
     });
 
+    const onWindowFocus = () => refreshSettings();
+    window.addEventListener('focus', onWindowFocus);
+
     return () => {
+      window.removeEventListener('focus', onWindowFocus);
       unsubTheme();
       unsubState();
       unsubMount();
@@ -558,14 +676,24 @@ export function App() {
   const commitItems = useCallback((nextItems: BoardItem[], recordUndo = true, markDirty = true) => {
     itemsRef.current = nextItems;
     setHistory((prev) => (recordUndo ? pushHistory(prev, nextItems) : { ...prev, present: nextItems }));
+    if (recordUndo || markDirty) setUndoToast(null);
     if (markDirty) {
       editVersionRef.current += 1;
       setSaveState('dirty');
     }
   }, []);
 
+  const commitAutoArrange = useCallback((nextItems: BoardItem[]) => {
+    const currentItems = itemsRef.current;
+    const affected = nextItems.filter((item, index) => item !== currentItems[index]);
+    if (affected.length === 0) return;
+    commitItems(nextItems, true);
+    showActionUndo('undoArrangeMessage', affected);
+  }, [commitItems, showActionUndo]);
+
   const beginEditNode = useCallback((nodeId: string | null) => {
     if (nodeId) {
+      setUndoToast(null);
       if (editingNodeIdRef.current !== nodeId) {
         editBaseItemsRef.current = itemsRef.current;
       }
@@ -628,6 +756,7 @@ export function App() {
         itemsRef.current = next;
         setHistory((prev) => pushHistory({ ...prev, present: base }, next));
         editVersionRef.current += 1;
+        setUndoToast(null);
         setSaveState('dirty');
         return;
       }
@@ -652,6 +781,11 @@ export function App() {
       setSaveState('saving');
       try {
         const currentItems = itemsRef.current;
+        if (pendingEmbeddedByteSize(embeddedBlobsRef.current, currentItems) > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+          setSaveState('error');
+          showToast(translate(localeRef.current, 'importReasonAggregate'));
+          return false;
+        }
         const keepAttachmentIds: string[] = [];
         const newAttachments: Record<string, { base64: string; fileName: string; mimeType: string }> = {};
 
@@ -659,12 +793,17 @@ export function App() {
           if ((item.kind === 'image' || item.kind === 'video' || item.kind === 'audio') && item.source.kind === 'embedded') {
             const id = item.source.attachmentId;
             const entry = embeddedBlobsRef.current[id];
-            if (entry?.isNew && entry.base64) {
-              newAttachments[id] = {
-                base64: entry.base64,
-                fileName: entry.fileName,
-                mimeType: entry.mimeType,
-              };
+            if (entry?.isNew) {
+              const encoded = entry.base64 ?? (entry.pendingBase64 ? await entry.pendingBase64 : undefined);
+              if (encoded) {
+                newAttachments[id] = {
+                  base64: encoded,
+                  fileName: entry.fileName,
+                  mimeType: entry.mimeType,
+                };
+              } else {
+                keepAttachmentIds.push(id);
+              }
             } else {
               keepAttachmentIds.push(id);
             }
@@ -689,17 +828,29 @@ export function App() {
           items: currentItems,
         };
 
-        const res = await hostBridge.invokeCommand<{
-          assetId: string;
-          revisionId: string;
-        }>('board.save', {
+        const saveInput: Record<string, unknown> = {
           assetId: asset.assetId,
           expectedRevisionId: revisionRef.current || undefined,
           document: nextDoc,
           keepAttachmentIds,
           newAttachments,
           ...(previewPngBase64 ? { previewPngBase64 } : {}),
-        });
+        };
+        let inputSize = getJsonUtf8ByteSize(saveInput);
+        if (inputSize > MAX_PLUGIN_JSON_RPC_BYTES && previewPngBase64) {
+          delete saveInput.previewPngBase64;
+          inputSize = getJsonUtf8ByteSize(saveInput);
+        }
+        if (inputSize > MAX_PLUGIN_JSON_RPC_BYTES) {
+          setSaveState('error');
+          showToast(translate(localeRef.current, 'savePayloadTooLarge'));
+          return false;
+        }
+
+        const res = await hostBridge.invokeCommand<{
+          assetId: string;
+          revisionId: string;
+        }>('board.save', saveInput);
 
         revisionRef.current = res.revisionId;
         setRevisionId(res.revisionId);
@@ -744,12 +895,12 @@ export function App() {
   useEffect(() => hostBridge.onSaveRequested(() => saveBoard()), [saveBoard]);
 
   useEffect(() => {
-    if (saveState !== 'dirty' || settings.autoSaveIntervalMs <= 0) return;
+    if (saveState !== 'dirty' || !settings.autoSaveOnEdit) return;
     const timer = window.setTimeout(() => {
       void saveBoard();
-    }, settings.autoSaveIntervalMs);
+    }, 350);
     return () => window.clearTimeout(timer);
-  }, [saveState, settings.autoSaveIntervalMs, saveBoard, items]);
+  }, [saveState, settings.autoSaveOnEdit, saveBoard, items, boardDoc]);
 
   const insertLinkedAssets = useCallback((
     assetsToInsert: readonly AssetSummary[],
@@ -839,9 +990,48 @@ export function App() {
     files: readonly File[],
     centerWorld?: { x: number; y: number },
   ) => {
-    const mediaFiles = files.filter((f) =>
-      f.type.startsWith('image/') || f.type.startsWith('video/') || f.type.startsWith('audio/'));
-    if (mediaFiles.length === 0) return;
+    const isSupportedMedia = (file: File) =>
+      file.type.startsWith('image/') || file.type.startsWith('video/') || file.type.startsWith('audio/');
+    const acceptedFiles = files.slice(0, MAX_EXTERNAL_PASTE_FILES);
+    const overPasteLimitFiles = files.slice(MAX_EXTERNAL_PASTE_FILES);
+    const mediaWithinPasteLimit = acceptedFiles.filter(isSupportedMedia);
+    const unsupportedFiles = acceptedFiles.filter((file) => !isSupportedMedia(file));
+    let remainingEmbeddedBytes = settings.pasteExternalAsLibraryAsset
+      ? Number.POSITIVE_INFINITY
+      : Math.max(0, MAX_SAFE_EMBEDDED_RPC_BYTES - pendingEmbeddedByteSize(embeddedBlobsRef.current, itemsRef.current));
+    const mediaFiles: File[] = [];
+    const tooLargeFiles: File[] = [];
+    const overEmbeddedBudgetFiles: File[] = [];
+    for (const file of mediaWithinPasteLimit) {
+      if (file.size > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+        tooLargeFiles.push(file);
+      } else if (!settings.pasteExternalAsLibraryAsset && file.size > remainingEmbeddedBytes) {
+        overEmbeddedBudgetFiles.push(file);
+      } else {
+        mediaFiles.push(file);
+        if (!settings.pasteExternalAsLibraryAsset) remainingEmbeddedBytes -= file.size;
+      }
+    }
+    const skippedFiles = [
+      ...unsupportedFiles.map((file) => ({ fileName: file.name || 'file', reason: 'unsupported-format' })),
+      ...overPasteLimitFiles.map((file) => ({ fileName: file.name || 'file', reason: 'paste-limit' })),
+      ...tooLargeFiles.map((file) => ({ fileName: file.name || 'file', reason: 'embedded-transfer-too-large-for-memory' })),
+      ...overEmbeddedBudgetFiles.map((file) => ({ fileName: file.name || 'file', reason: 'embedded-paste-budget-exceeded' })),
+    ];
+    const showImportSkips = () => {
+      if (skippedFiles.length === 0) return;
+      const details = skippedFiles.slice(0, 2).map((file) =>
+        translate(localeRef.current, 'importSkipReason', {
+          fileName: file.fileName,
+          reason: importSkipReasonLabel(localeRef.current, file.reason),
+        }),
+      );
+      showToast(`${translate(localeRef.current, 'importSkip', { count: skippedFiles.length })}: ${details.join(' · ')}`);
+    };
+    if (mediaFiles.length === 0) {
+      showImportSkips();
+      return;
+    }
 
     if (settings.pasteExternalAsLibraryAsset) {
       const imported: AssetSummary[] = [];
@@ -860,6 +1050,7 @@ export function App() {
       }
       insertLinkedAssets(imported, centerWorld);
       showToast(translate(locale, 'pasteAssetsToast', { count: imported.length }));
+      showImportSkips();
       return;
     }
 
@@ -871,15 +1062,28 @@ export function App() {
     for (let i = 0; i < mediaFiles.length; i += 1) {
       const file = mediaFiles[i]!;
       const attachmentId = crypto.randomUUID();
-      const base64 = await fileToBase64(file);
       const blobUrl = URL.createObjectURL(file);
       const mimeType = file.type || 'application/octet-stream';
       const fileName = file.name || `media-${Date.now()}.${mimeType.startsWith('video/') ? 'mp4' : 'png'}`;
+      const pendingBase64 = fileToBase64(file).then((encoded) => {
+        const current = embeddedBlobsRef.current[attachmentId];
+        if (current && current.isNew) {
+          embeddedBlobsRef.current = {
+            ...embeddedBlobsRef.current,
+            [attachmentId]: { ...current, base64: encoded },
+          };
+          setEmbeddedBlobs((prev) => {
+            const existing = prev[attachmentId];
+            return existing ? { ...prev, [attachmentId]: { ...existing, base64: encoded } } : prev;
+          });
+        }
+        return encoded;
+      });
 
       newBlobs[attachmentId] = {
         attachmentId,
         blobUrl,
-        base64,
+        pendingBase64,
         fileName,
         mimeType,
         byteSize: file.size,
@@ -948,10 +1152,12 @@ export function App() {
       }
     }
 
+    embeddedBlobsRef.current = { ...embeddedBlobsRef.current, ...newBlobs };
     setEmbeddedBlobs((prev) => ({ ...prev, ...newBlobs }));
     commitItems([...itemsRef.current, ...created], true);
     setSelectedIds(new Set(created.map((c) => c.id)));
     showToast(translate(locale, 'pasteEmbeddedToast', { count: created.length }));
+    showImportSkips();
   }, [commitItems, insertLinkedAssets, locale, settings.pasteExternalAsLibraryAsset, showToast, stageSize.height, stageSize.width]);
 
   const handleSaveEmbeddedToLibrary = useCallback(async (
@@ -964,7 +1170,7 @@ export function App() {
     if (!blobEntry) return;
     setImportingEmbeddedId(item.id);
     try {
-      let base64 = blobEntry.base64;
+      let base64 = blobEntry.base64 ?? (blobEntry.pendingBase64 ? await blobEntry.pendingBase64 : undefined);
       if (!base64) {
         const resp = await fetch(blobEntry.blobUrl);
         const blob = await resp.blob();
@@ -1011,6 +1217,32 @@ export function App() {
     }
   }, [updateItem, showToast]);
 
+  const handleBatchSaveEmbeddedToLibrary = useCallback(async (
+    selected: readonly BoardItem[],
+    targetFolderId: string | null = activeBoardRef.current?.managedFolderId ?? null,
+  ) => {
+    const result = await saveEmbeddedMediaSequentially(
+      selected,
+      targetFolderId,
+      async (item, folderId) => {
+        await handleSaveEmbeddedToLibrary(item, folderId);
+        const current = itemsRef.current.find((candidate) => candidate.id === item.id);
+        if (!current || (current.kind !== 'image' && current.kind !== 'video' && current.kind !== 'audio') || current.source.kind !== 'asset') {
+          throw new Error('Embedded import did not create a library link.');
+        }
+      },
+      ({ processed, total }) => showToast(translate(localeRef.current, 'batchSaveProgress', { done: processed, total })),
+    );
+    if (result.failures.length === 0 && result.skippedLockedCount === 0) {
+      showToast(translate(localeRef.current, 'batchSaveComplete', { count: result.savedIds.length }));
+    } else {
+      showToast(translate(localeRef.current, 'batchSavePartial', {
+        saved: result.savedIds.length,
+        failed: result.failures.length + result.skippedLockedCount,
+      }));
+    }
+  }, [handleSaveEmbeddedToLibrary, showToast]);
+
   const handleExtractVideoFrame = useCallback((item: VideoBoardItem, videoEl: HTMLVideoElement) => {
     if (videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
     const canvas = document.createElement('canvas');
@@ -1021,6 +1253,10 @@ export function App() {
     ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
     canvas.toBlob((blob) => {
       if (!blob) return;
+      if (pendingEmbeddedByteSize(embeddedBlobsRef.current, itemsRef.current) + blob.size > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+        showToast(translate(localeRef.current, 'importReasonAggregate'));
+        return;
+      }
       void fileToBase64(blob).then((base64) => {
         const attachmentId = crypto.randomUUID();
         const blobUrl = URL.createObjectURL(blob);
@@ -1089,13 +1325,16 @@ export function App() {
     setSelectedIds(new Set([swatch.id]));
   }, [commitItems, locale]);
 
-  const copySelectedToInternalClipboard = useCallback(() => {
-    const selected = itemsRef.current.filter((it) => selectedIds.has(it.id));
-    if (selected.length === 0) return;
+  const copySelectedToInternalClipboard = useCallback((ids: ReadonlySet<string> = selectedIds): string | null => {
+    const selected = itemsRef.current.filter((it) => ids.has(it.id));
+    if (selected.length === 0) return null;
     const copiedAt = Date.now();
-    internalClipboardRef.current = { items: selected, copiedAt, serpentSigAtCopy: null };
+    const copyToken = `serpentboard-internal:${crypto.randomUUID()}`;
+    internalClipboardRef.current = { items: selected, copiedAt, serpentSigAtCopy: null, copyToken };
+    void navigator.clipboard?.writeText(copyToken).catch(() => undefined);
+    hostBridge.writeTextToClipboard(copyToken);
     void hostBridge
-      .invokeCommand<{ assets: AssetSummary[] }>('board.paste-clipboard')
+      .invokeCommand<{ assets: AssetSummary[] }>('board.paste-clipboard', { checkAssetsOnly: true })
       .then((clip) => {
         const current = internalClipboardRef.current;
         if (!current || current.copiedAt !== copiedAt) return;
@@ -1106,7 +1345,21 @@ export function App() {
         };
       })
       .catch(() => undefined);
+    return copyToken;
   }, [selectedIds]);
+
+  const cutSelectedToInternalClipboard = useCallback((ids: ReadonlySet<string> = selectedIds): string | null => {
+    const cuttableIds = new Set(itemsRef.current
+      .filter((item) => ids.has(item.id) && !item.locked)
+      .map((item) => item.id));
+    if (cuttableIds.size === 0) return null;
+    const token = copySelectedToInternalClipboard(cuttableIds);
+    if (!token) return null;
+    const remaining = itemsRef.current.filter((item) => !cuttableIds.has(item.id));
+    commitItems(remaining, true);
+    setSelectedIds((current) => new Set([...current].filter((id) => !cuttableIds.has(id))));
+    return token;
+  }, [commitItems, copySelectedToInternalClipboard, selectedIds]);
 
   const pasteInternalClipboard = useCallback((targetWorld?: { x: number; y: number }): boolean => {
     const buf = internalClipboardRef.current;
@@ -1128,10 +1381,123 @@ export function App() {
     return true;
   }, [commitItems]);
 
+  const handleHostPaste = useCallback(async (
+    targetWorld?: { x: number; y: number },
+    nativeFiles: readonly File[] = [],
+  ): Promise<boolean> => {
+    try {
+      const clip = await hostBridge.invokeCommand<{
+        assets?: AssetSummary[];
+        importedAssets?: AssetSummary[];
+        externalFiles?: Array<{ fileName: string; mimeType: string; base64?: string; dataBase64?: string; byteSize?: number }>;
+        externalFileImportStatus?: string | null;
+        externalFileImportRequestedCount?: number;
+        externalFileSkipCount?: number;
+        externalFileSkips?: Array<{ fileName: string; reason: string }>;
+      }>('board.paste-clipboard', {
+        ...(nativeFiles.length > 0 ? { checkAssetsOnly: true } : {}),
+        pasteExternalAsLibraryAsset: settings.pasteExternalAsLibraryAsset,
+        targetFolderId: activeBoardRef.current?.managedFolderId ?? null,
+      });
+
+      if (clip.assets?.length) {
+        insertLinkedAssets(clip.assets, targetWorld);
+      }
+      if (clip.importedAssets?.length) {
+        insertLinkedAssets(clip.importedAssets, targetWorld);
+      }
+      if (nativeFiles.length > 0) {
+        await insertExternalFiles(nativeFiles, targetWorld);
+        return true;
+      } else if (!clip.assets?.length && !clip.importedAssets?.length) {
+        // Host clipboard IPC currently returns Base64. Keep the raw file budget at
+        // 20 MiB until a chunked Host transport is implemented.
+        const byteSizeOf = (file: NonNullable<typeof clip.externalFiles>[number]) =>
+          file.byteSize ?? embeddedBase64ByteLength(file.base64 ?? file.dataBase64);
+        const externalFiles = clip.externalFiles ?? [];
+        const limitedExternalFiles = externalFiles.slice(0, MAX_EXTERNAL_PASTE_FILES);
+        const overLimitFiles = externalFiles.slice(MAX_EXTERNAL_PASTE_FILES);
+        const oversized: typeof externalFiles = [];
+        const overBudget: typeof externalFiles = [];
+        const safeExternalFiles: typeof externalFiles = [];
+        let remainingBytes = Math.max(0, MAX_SAFE_EMBEDDED_RPC_BYTES - (
+          settings.pasteExternalAsLibraryAsset
+            ? 0
+            : pendingEmbeddedByteSize(embeddedBlobsRef.current, itemsRef.current)
+        ));
+        for (const file of limitedExternalFiles) {
+          const size = byteSizeOf(file);
+          if (size > MAX_SAFE_EMBEDDED_RPC_BYTES) {
+            oversized.push(file);
+          } else if (size > remainingBytes) {
+            overBudget.push(file);
+          } else {
+            safeExternalFiles.push(file);
+            remainingBytes -= size;
+          }
+        }
+        const safeFiles = externalClipboardFilesToFiles(safeExternalFiles);
+        if (safeFiles.length > 0) await insertExternalFiles(safeFiles, targetWorld);
+        const skipped = [
+          ...overLimitFiles.map((file) => ({ fileName: file.fileName, reason: 'paste-limit' })),
+          ...oversized.map((file) => ({ fileName: file.fileName, reason: 'embedded-transfer-too-large-for-memory' })),
+          ...overBudget.map((file) => ({ fileName: file.fileName, reason: 'embedded-paste-budget-exceeded' })),
+        ];
+        if (skipped.length > 0) {
+          const details = skipped.slice(0, 2).map((file) =>
+            translate(localeRef.current, 'importSkipReason', {
+              fileName: file.fileName,
+              reason: importSkipReasonLabel(localeRef.current, file.reason),
+            }),
+          );
+          showToast(`${translate(localeRef.current, 'importSkip', { count: skipped.length })}: ${details.join(' · ')}`);
+          return true;
+        }
+      }
+
+      const skipCount = clip.externalFileSkipCount ?? clip.externalFileSkips?.length ?? 0;
+      const importedCount = (clip.assets?.length ?? 0) + (clip.importedAssets?.length ?? 0);
+      const requestedImportCount = clip.externalFileImportRequestedCount ?? 0;
+      const importFailureCount = clip.externalFileImportStatus && clip.externalFileImportStatus !== 'completed'
+        ? Math.max(0, requestedImportCount - (clip.importedAssets?.length ?? 0))
+        : 0;
+      const notices: string[] = [];
+      if (importedCount > 0) {
+        notices.push(translate(localeRef.current, 'pasteAssetsToast', { count: importedCount }));
+      }
+      if (skipCount > 0) {
+        const details = (clip.externalFileSkips ?? []).slice(0, 2).map((skip) =>
+          translate(localeRef.current, 'importSkipReason', {
+            fileName: skip.fileName,
+            reason: importSkipReasonLabel(localeRef.current, skip.reason),
+          }),
+        );
+        notices.push(`${translate(localeRef.current, 'importSkip', { count: skipCount })}${details.length ? `: ${details.join(' · ')}` : ''}`);
+      }
+      if (importFailureCount > 0) {
+        notices.push(`${translate(localeRef.current, 'importSkip', { count: importFailureCount })}: ${clip.externalFileImportStatus}`);
+      } else if (clip.externalFileImportStatus && clip.externalFileImportStatus !== 'completed' && importedCount === 0) {
+        notices.push(`${translate(localeRef.current, 'importSkip', { count: requestedImportCount })}: ${clip.externalFileImportStatus}`);
+      }
+      if (notices.length > 0) {
+        showToast(notices.join(' · '));
+        return true;
+      }
+      return Boolean(clip.assets?.length || clip.importedAssets?.length || clip.externalFiles?.length);
+    } catch {
+      if (nativeFiles.length > 0) {
+        await insertExternalFiles(nativeFiles, targetWorld);
+        return true;
+      }
+      return pasteInternalClipboard(targetWorld);
+    }
+  }, [insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, settings.pasteExternalAsLibraryAsset, showToast]);
+
   const createRegionFromSelection = useCallback((targetIds?: ReadonlySet<string>) => {
     const ids = targetIds ?? selectedIds;
-    const sel = itemsRef.current.filter((it) => ids.has(it.id) && !it.hidden);
+    const sel = visibleItemsRef.current.filter((it) => ids.has(it.id));
     if (sel.length === 0) return;
+    const visibleIds = new Set(sel.map((item) => item.id));
     const bounds = getCombinedBounds(sel);
     if (!bounds) return;
     const frameZ = nextZ(itemsRef.current);
@@ -1150,7 +1516,7 @@ export function App() {
     };
     let memberZ = frameZ + 1;
     const next = itemsRef.current.map((it) => {
-      if (!ids.has(it.id) || it.kind === 'frame') return it;
+      if (!visibleIds.has(it.id) || it.kind === 'frame') return it;
       const z = Math.max(it.zIndex, memberZ);
       memberZ = z + 1;
       return { ...it, frameId: frame.id, zIndex: z } as BoardItem;
@@ -1159,9 +1525,30 @@ export function App() {
     setSelectedIds(new Set([frame.id]));
   }, [commitItems, selectedIds]);
 
-  // Global paste handler: prioritize internal board copies when newer than Serpent library clipboard
+  // Global copy & paste handlers: write OS clipboard marker on copy and prefer internal copy when matched
   const nativePasteHandledRef = useRef(0);
   useEffect(() => {
+    const onCopy = (e: ClipboardEvent) => {
+      if (!boardDocRef.current || editingNodeIdRef.current !== null || selectedIds.size === 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const token = copySelectedToInternalClipboard();
+      if (token && e.clipboardData) {
+        e.preventDefault();
+        e.clipboardData.setData('text/plain', token);
+      }
+    };
+    const onCut = (e: ClipboardEvent) => {
+      if (!boardDocRef.current || editingNodeIdRef.current !== null || selectedIds.size === 0) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      const token = cutSelectedToInternalClipboard();
+      if (!token || !e.clipboardData) return;
+      e.preventDefault();
+      e.clipboardData.setData('text/plain', token);
+    };
     const onPaste = (e: ClipboardEvent) => {
       if (!boardDocRef.current) return;
       const target = e.target as HTMLElement | null;
@@ -1172,48 +1559,20 @@ export function App() {
       e.preventDefault();
       const files = e.clipboardData ? Array.from(e.clipboardData.files) : [];
       const text = e.clipboardData?.getData('text/plain') ?? '';
+      const trimmedText = text.trim();
       const targetWorld = resolvePasteWorld();
+      const internalAtPaste = internalClipboardRef.current;
+      if (internalAtPaste && internalAtPaste.items.length > 0 && trimmedText === internalAtPaste.copyToken) {
+        pasteInternalClipboard(targetWorld);
+        return;
+      }
 
       void (async () => {
-        try {
-          const clip = await hostBridge.invokeCommand<{
-            assets: AssetSummary[];
-            externalFiles?: Array<{ fileName: string; mimeType: string; base64?: string; dataBase64?: string }>;
-          }>('board.paste-clipboard');
-          const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(',') || null;
-          const internal = internalClipboardRef.current;
-          if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-            if (files.length > 0) {
-              await insertExternalFiles(files, targetWorld);
-              return;
-            }
-            if (pasteInternalClipboard(targetWorld)) return;
-          }
-          if (clip.assets && clip.assets.length > 0) {
-            insertLinkedAssets(clip.assets, targetWorld);
-            showToast(translate(locale, 'pasteAssetsToast', { count: clip.assets.length }));
-            return;
-          }
-          if (files.length > 0) {
-            await insertExternalFiles(files, targetWorld);
-            return;
-          }
-          const converted = externalClipboardFilesToFiles(clip.externalFiles);
-          if (converted.length > 0) {
-            await insertExternalFiles(converted, targetWorld);
-            return;
-          }
-          if (pasteInternalClipboard(targetWorld)) return;
-        } catch {
-          // Fall back to external clipboard data or internal clipboard
-          if (files.length > 0) {
-            await insertExternalFiles(files, targetWorld);
-            return;
-          }
-          if (pasteInternalClipboard(targetWorld)) return;
-        }
-        if (text.trim().length > 0) {
-          const pastedText = text.trim();
+        const didPaste = await handleHostPaste(targetWorld, files);
+        if (didPaste) return;
+        if (trimmedText.length === 0 && pasteInternalClipboard(targetWorld)) return;
+        if (trimmedText.length > 0) {
+          const pastedText = trimmedText;
           const w = Math.max(220, Math.min(480, Math.ceil(fontSize * 12)));
           const h = Math.max(40, Math.ceil(fontSize * 1.4) + 12);
           const txtNode: BoardItem = {
@@ -1234,7 +1593,8 @@ export function App() {
             ...(textStyle.strokeWidth > 0
               ? { strokeColor: textStyle.strokeColor, strokeWidth: textStyle.strokeWidth }
               : {}),
-            showBackground: false,
+            showBackground: textBackground.showBackground,
+            ...(textBackground.showBackground ? { backgroundColor: textBackground.backgroundColor } : {}),
             zIndex: nextZ(itemsRef.current),
             createdAt: new Date().toISOString(),
           };
@@ -1244,14 +1604,21 @@ export function App() {
       })();
     };
 
+    window.addEventListener('copy', onCopy);
+    window.addEventListener('cut', onCut);
     window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
-  }, [commitItems, fontSize, insertExternalFiles, insertLinkedAssets, locale, pasteInternalClipboard, resolvePasteWorld, showToast, strokeColor, textStyle]);
+    return () => {
+      window.removeEventListener('copy', onCopy);
+      window.removeEventListener('cut', onCut);
+      window.removeEventListener('paste', onPaste);
+    };
+  }, [commitItems, copySelectedToInternalClipboard, cutSelectedToInternalClipboard, fontSize, handleHostPaste, pasteInternalClipboard, resolvePasteWorld, selectedIds.size, strokeColor, textBackground, textStyle]);
 
   // Global keyboard shortcuts (no bare single-letter hotkeys that conflict with typing)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setShiftHeld(true);
+      if (e.key === 'Alt') setAltHeld(true);
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
@@ -1269,6 +1636,11 @@ export function App() {
       }
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return;
+      }
+      if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setBoardSearchOpen(true);
         return;
       }
       if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'b') {
@@ -1303,11 +1675,17 @@ export function App() {
         }
         return;
       }
-      if (mod && e.key.toLowerCase() === 'c' && selectedIds.size > 0) {
+      if (mod && (e.code === 'KeyC' || e.key.toLowerCase() === 'c') && selectedIds.size > 0) {
+        e.preventDefault();
         copySelectedToInternalClipboard();
         return;
       }
-      if (mod && e.key.toLowerCase() === 'd' && selectedIds.size > 0) {
+      if (mod && (e.code === 'KeyX' || e.key.toLowerCase() === 'x') && selectedIds.size > 0) {
+        e.preventDefault();
+        cutSelectedToInternalClipboard();
+        return;
+      }
+      if (mod && (e.code === 'KeyD' || e.key.toLowerCase() === 'd') && selectedIds.size > 0) {
         e.preventDefault();
         copySelectedToInternalClipboard();
         pasteInternalClipboard();
@@ -1318,44 +1696,42 @@ export function App() {
         createRegionFromSelection();
         return;
       }
-      if (mod && e.key.toLowerCase() === 'v') {
+      if (mod && (e.code === 'KeyV' || e.key.toLowerCase() === 'v')) {
         const keyDownAt = Date.now();
         const targetWorld = resolvePasteWorld();
         window.setTimeout(() => {
           if (nativePasteHandledRef.current >= keyDownAt - 10) return;
           if (!boardDocRef.current) return;
-          void hostBridge
-            .invokeCommand<{
-              assets: AssetSummary[];
-              externalFiles?: Array<{ fileName: string; mimeType: string; base64?: string; dataBase64?: string }>;
-            }>('board.paste-clipboard')
-            .then(async (clip) => {
-              const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(',') || null;
-              const internal = internalClipboardRef.current;
-              if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-                pasteInternalClipboard(targetWorld);
-                return;
-              }
-              if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets, targetWorld);
-                showToast(translate(localeRef.current, 'pasteAssetsToast', { count: clip.assets.length }));
-              } else {
-                const converted = externalClipboardFilesToFiles(clip.externalFiles);
-                if (converted.length > 0) {
-                  await insertExternalFiles(converted, targetWorld);
-                } else {
-                  pasteInternalClipboard(targetWorld);
-                }
-              }
-            })
-            .catch(() => {
+          void (async () => {
+            if (await handleHostPaste(targetWorld)) return;
+            let clipText = '';
+            try {
+              clipText = (await navigator.clipboard?.readText())?.trim() ?? '';
+            } catch {
+              clipText = '';
+            }
+            const internal = internalClipboardRef.current;
+            if (internal && (!clipText || clipText === internal.copyToken)) {
               pasteInternalClipboard(targetWorld);
-            });
+            }
+          })();
         }, 40);
+        return;
+      }
+      if (!IS_MAC && e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        setUndoToast(null);
+        setHistory((prev) => {
+          if (prev.future.length === 0) return prev;
+          editVersionRef.current += 1;
+          setSaveState('dirty');
+          return redoHistory(prev);
+        });
         return;
       }
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
+        setUndoToast(null);
         lastBrushAnchorRef.current = null;
         setHistory((prev) => {
           const canChange = e.shiftKey ? prev.future.length > 0 : prev.past.length > 0;
@@ -1368,7 +1744,7 @@ export function App() {
       }
       if (mod && e.key.toLowerCase() === 'a') {
         e.preventDefault();
-        setSelectedIds(new Set(itemsRef.current.filter((it) => !it.hidden).map((it) => it.id)));
+        setSelectedIds(new Set(visibleItemsRef.current.map((it) => it.id)));
         return;
       }
       if (mod && e.key === '0') {
@@ -1378,25 +1754,35 @@ export function App() {
       }
       if (e.shiftKey && !mod && !e.altKey && e.code === 'Digit1') {
         e.preventDefault();
-        const bounds = getCombinedBounds(itemsRef.current);
+        const bounds = getCombinedBounds(visibleItemsRef.current);
         if (bounds) setViewport(fitBoundsInViewport(bounds, stageSize.width, stageSize.height));
         return;
       }
       if (e.shiftKey && !mod && !e.altKey && e.code === 'Digit2') {
         e.preventDefault();
-        const sel = itemsRef.current.filter((it) => selectedIds.has(it.id));
+        const sel = visibleItemsRef.current.filter((it) => selectedIds.has(it.id));
         const bounds = getCombinedBounds(sel);
         if (bounds) setViewport(fitBoundsInViewport(bounds, stageSize.width, stageSize.height));
         return;
       }
       if ((e.key === 'Backspace' || e.key === 'Delete') && selectedIds.size > 0) {
         e.preventDefault();
-        const remaining = itemsRef.current.filter((it) => !selectedIds.has(it.id) || it.locked);
+        const deletedItems = itemsRef.current.filter((it) => selectedIds.has(it.id) && !it.locked && visibleItemsRef.current.some((visible) => visible.id === it.id));
+        const deletedIds = new Set(deletedItems.map((it) => it.id));
+        const remaining = itemsRef.current.filter((it) => !deletedIds.has(it.id));
         if (remaining.length !== itemsRef.current.length) {
           lastBrushAnchorRef.current = null;
           commitItems(remaining, true);
+          showActionUndo('undoDeleteMessage', deletedItems);
           setSelectedIds(new Set());
         }
+        return;
+      }
+      if (e.altKey && !mod && !e.shiftKey && selectedIds.size > 0 && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        e.preventDefault();
+        const direction = e.key === 'ArrowUp' ? 'up' : 'down';
+        const next = moveSelectedOneLayer(itemsRef.current, selectedIds, direction);
+        if (next.some((item, index) => item !== itemsRef.current[index])) commitItems(next, true);
         return;
       }
       if (!mod && !e.altKey && selectedIds.size > 0) {
@@ -1432,6 +1818,10 @@ export function App() {
           setCommandPaletteOpen(false);
           return;
         }
+        if (boardSearchOpen) {
+          setBoardSearchOpen(false);
+          return;
+        }
         setSelectedIds(new Set());
         setCroppingId(null);
         selectTool('select');
@@ -1440,11 +1830,13 @@ export function App() {
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.key === 'Shift') setShiftHeld(false);
+      if (e.key === 'Alt') setAltHeld(false);
       if (e.code === 'Space') setSpaceHeld(false);
     };
     const onWindowBlur = () => {
       setSpaceHeld(false);
       setShiftHeld(false);
+      setAltHeld(false);
       setDragPreview(null);
       draggingLibraryAssetRef.current = null;
     };
@@ -1456,7 +1848,7 @@ export function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, [commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showToast, stageSize.height, stageSize.width]);
+  }, [boardSearchOpen, commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, cutSelectedToInternalClipboard, handleHostPaste, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showActionUndo, showToast, stageSize.height, stageSize.width]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -1565,8 +1957,8 @@ export function App() {
         };
         setMarqueeBounds(null);
         if (box.width > 4 || box.height > 4) {
-          const hits = itemsRef.current
-            .filter((it) => !it.hidden && rectsIntersect(box, getItemBounds(it)))
+          const hits = visibleItemsRef.current
+            .filter((it) => rectsIntersect(box, getItemBounds(it)))
             .map((it) => it.id);
           setSelectedIds(new Set(hits));
         }
@@ -1762,7 +2154,7 @@ export function App() {
     }
 
     if (activeTool === 'connector') {
-      const from = findNearestAnchorOnItems(world.x, world.y, itemsRef.current, 28 / viewportRef.current.zoom);
+      const from = findNearestAnchorOnItems(world.x, world.y, visibleItemsRef.current, 28 / viewportRef.current.zoom);
       const conn: ConnectorBoardItem = {
         id: crypto.randomUUID(),
         kind: 'connector',
@@ -1778,7 +2170,7 @@ export function App() {
       setDraftConnector(current);
       const onMove = (ev: MouseEvent) => {
         const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
-        const to = findNearestAnchorOnItems(pt.x, pt.y, itemsRef.current, 28 / viewportRef.current.zoom);
+        const to = findNearestAnchorOnItems(pt.x, pt.y, visibleItemsRef.current, 28 / viewportRef.current.zoom);
         current = { ...current, to };
         setDraftConnector(current);
       };
@@ -1843,6 +2235,7 @@ export function App() {
         }
         if (anyErased) {
           editVersionRef.current += 1;
+          setUndoToast(null);
           setHistory((prev) => pushHistory({ ...prev, present: baseItems }, workingItems));
           setSaveState('dirty');
         }
@@ -1882,7 +2275,8 @@ export function App() {
         ...(textStyle.strokeWidth > 0
           ? { strokeColor: textStyle.strokeColor, strokeWidth: textStyle.strokeWidth }
           : {}),
-        showBackground: false,
+        showBackground: textBackground.showBackground,
+        ...(textBackground.showBackground ? { backgroundColor: textBackground.backgroundColor } : {}),
         zIndex: nextZ(preCreateItems),
         createdAt: new Date().toISOString(),
       };
@@ -2041,8 +2435,14 @@ export function App() {
     }
 
     const movingItems = baseItems.filter((it) => dragIds.has(it.id));
-    const staticItems = baseItems.filter((it) => !dragIds.has(it.id));
-    const baseBounds = getCombinedBounds(movingItems);
+    const duplicateOnDrag = e.altKey && movingItems.length > 0;
+    const activeClones = duplicateOnDrag
+      ? cloneItemsBatchWithOffset(movingItems, 0, 0, nextZ(baseItems))
+      : null;
+    const duplicateIds = activeClones ? new Set(activeClones.map((c) => c.id)) : null;
+    const displayedMovingItems = visibleItemsRef.current.filter((it) => dragIds.has(it.id));
+    const staticItems = visibleItemsRef.current.filter((it) => duplicateOnDrag || !dragIds.has(it.id));
+    const baseBounds = getCombinedBounds(displayedMovingItems.length > 0 ? displayedMovingItems : movingItems);
     const startX = e.clientX;
     const startY = e.clientY;
     let moved = false;
@@ -2050,6 +2450,9 @@ export function App() {
     const onMove = (ev: MouseEvent) => {
       if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 3) {
         moved = true;
+        if (duplicateOnDrag) {
+          document.body.style.cursor = buildDuplicateCursor();
+        }
       }
       if (!moved) return;
       const rawDx = (ev.clientX - startX) / viewportRef.current.zoom;
@@ -2073,13 +2476,19 @@ export function App() {
         setSnapGuides([]);
       }
 
-      const next = baseItems.map((it) => (dragIds.has(it.id) ? moveItemBy(it, dx, dy) : it));
-      setHistory((prev) => ({ ...prev, present: next }));
+      if (activeClones) {
+        const movedClones = activeClones.map((clone) => moveItemBy(clone, dx, dy));
+        setHistory((prev) => ({ ...prev, present: [...baseItems, ...movedClones] }));
+      } else {
+        const next = baseItems.map((it) => (dragIds.has(it.id) ? moveItemBy(it, dx, dy) : it));
+        setHistory((prev) => ({ ...prev, present: next }));
+      }
     };
 
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
       setSnapGuides([]);
       if (!moved && enterEditOnClick) {
         beginEditNode(item.id);
@@ -2087,9 +2496,10 @@ export function App() {
       }
       if (moved) {
         let finalItems = itemsRef.current;
+        const targetMoveIds = duplicateIds ?? dragIds;
         if (item.kind !== 'frame') {
           finalItems = finalItems.map((it) => {
-            if (!dragIds.has(it.id) || it.kind === 'frame') return it;
+            if (!targetMoveIds.has(it.id) || it.kind === 'frame') return it;
             const cb = getItemBounds(it);
             const cx = (cb.minX + cb.maxX) / 2;
             const cy = (cb.minY + cb.maxY) / 2;
@@ -2103,9 +2513,12 @@ export function App() {
             }
             return it;
           });
-          setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
-        } else {
-          setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
+        }
+        editVersionRef.current += 1;
+        setUndoToast(null);
+        setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
+        if (duplicateIds) {
+          setSelectedIds(duplicateIds);
         }
         setSaveState('dirty');
       }
@@ -2126,8 +2539,11 @@ export function App() {
     const baseItems = itemsRef.current;
     const origBounds = getItemBounds(item);
     const minSize = 16;
+    let didMove = false;
 
     const onMove = (ev: MouseEvent) => {
+      if (ev.clientX === startX && ev.clientY === startY) return;
+      didMove = true;
       const safeZoom = Math.max(0.05, viewportRef.current.zoom || 1);
       const dx = (ev.clientX - startX) / safeZoom;
       const dy = (ev.clientY - startY) / safeZoom;
@@ -2184,7 +2600,10 @@ export function App() {
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (!didMove) return;
       const finalItems = itemsRef.current;
+      editVersionRef.current += 1;
+      setUndoToast(null);
       setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
       setSaveState('dirty');
     };
@@ -2202,6 +2621,7 @@ export function App() {
     const stageEl = stageRef.current;
     if (!stageEl) return;
     const baseItems = itemsRef.current;
+    let didMove = false;
     const itemsMap = new Map(baseItems.map((it) => [it.id, it]));
     const origP1 = item.kind === 'shape'
       ? { x: item.x, y: item.y }
@@ -2211,6 +2631,8 @@ export function App() {
       : resolveAnchorPoint(item.to, itemsMap);
 
     const onMove = (ev: MouseEvent) => {
+      if (ev.clientX === e.clientX && ev.clientY === e.clientY) return;
+      didMove = true;
       const rect = stageEl.getBoundingClientRect();
       const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
 
@@ -2305,7 +2727,10 @@ export function App() {
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      if (!didMove) return;
       const finalItems = itemsRef.current;
+      editVersionRef.current += 1;
+      setUndoToast(null);
       setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
       setSaveState('dirty');
     };
@@ -2327,6 +2752,7 @@ export function App() {
     const startX = e.clientX;
     const startY = e.clientY;
     const baseItems = itemsRef.current;
+    let didMove = false;
     const minW = item.kind === 'audio' ? 200 : 40;
     const minH = item.kind === 'audio' ? 56 : 40;
     const orig = {
@@ -2339,6 +2765,8 @@ export function App() {
     const origCrop = item.kind === 'image' ? (item.crop ?? { x: 0, y: 0, w: 1, h: 1 }) : null;
 
     const onMove = (ev: MouseEvent) => {
+      if (ev.clientX === startX && ev.clientY === startY) return;
+      didMove = true;
       const safeZoom = Math.max(0.05, Number.isFinite(viewportRef.current.zoom) ? viewportRef.current.zoom : 1);
       const dx = (ev.clientX - startX) / safeZoom;
       const dy = (ev.clientY - startY) / safeZoom;
@@ -2381,7 +2809,7 @@ export function App() {
       let h = resized.h;
 
       if (snapEnabled) {
-        const otherItems = baseItems.filter((it) => it.id !== item.id && !it.hidden);
+        const otherItems = visibleItemsRef.current.filter((it) => it.id !== item.id);
         const snap = computeResizeSnap(
           { minX: x, minY: y, maxX: x + w, maxY: y + h, width: w, height: h },
           {
@@ -2419,7 +2847,10 @@ export function App() {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       setSnapGuides([]);
+      if (!didMove) return;
       const finalItems = itemsRef.current;
+      editVersionRef.current += 1;
+      setUndoToast(null);
       setHistory((prev) => pushHistory({ ...prev, present: baseItems }, finalItems));
       setSaveState('dirty');
     };
@@ -2469,7 +2900,7 @@ export function App() {
       const world = screenToWorld(viewportRef.current, clientX - rect.left, clientY - rect.top);
       const snapped = computeSnappedDropPlacement({
         origin: world,
-        otherItems: itemsRef.current,
+        otherItems: visibleItemsRef.current,
         thresholdWorld: 8 / viewportRef.current.zoom,
         snapEnabled,
         asset,
@@ -2534,7 +2965,7 @@ export function App() {
         const asset = JSON.parse(assetJson) as AssetSummary;
         const snapped = computeSnappedDropPlacement({
           origin: world,
-          otherItems: itemsRef.current,
+          otherItems: visibleItemsRef.current,
           thresholdWorld: 8 / viewportRef.current.zoom,
           snapEnabled,
           asset,
@@ -2548,7 +2979,7 @@ export function App() {
     if (draggingAsset && e.dataTransfer.files.length === 0) {
       const snapped = computeSnappedDropPlacement({
         origin: world,
-        otherItems: itemsRef.current,
+        otherItems: visibleItemsRef.current,
         thresholdWorld: 8 / viewportRef.current.zoom,
         snapEnabled,
         asset: draggingAsset,
@@ -2560,7 +2991,7 @@ export function App() {
     if (files.length > 0) {
       const snapped = computeSnappedDropPlacement({
         origin: world,
-        otherItems: itemsRef.current,
+        otherItems: visibleItemsRef.current,
         thresholdWorld: 8 / viewportRef.current.zoom,
         snapEnabled,
         externalCount: files.length,
@@ -2569,89 +3000,106 @@ export function App() {
     }
   };
 
-  const handleExport = async (options: ExportOptions) => {
-    let targetItems = items;
-    let bounds: WorldBounds | null | undefined;
-    if (options.scope === 'selection' && selectedIds.size > 0) {
-      targetItems = items.filter((it) => selectedIds.has(it.id));
-      bounds = getCombinedBounds(targetItems);
-    } else if (options.scope === 'frame' && options.frameId) {
-      const frame = items.find((it) => it.id === options.frameId && it.kind === 'frame');
-      if (frame) {
-        bounds = getItemBounds(frame);
-        targetItems = items.filter((it) => rectsIntersect(bounds!, getItemBounds(it)));
-      }
-    }
-
-    const bgColor = theme === 'light' ? '#f5f6f8' : '#1b1d22';
-    const baseName = (boardDoc?.title || 'SerpentBoard').replace(/\.serpboard$/iu, '');
-    const fileName = `${baseName}.${options.format}`;
-
-    if (options.format === 'svg') {
-      const svg = exportBoardToSvgString({ items: targetItems, bounds, backgroundColor: bgColor });
-      if (options.destination === 'download') {
-        const blob = new Blob([svg], { type: 'image/svg+xml' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = fileName;
-        a.click();
-        URL.revokeObjectURL(url);
-      } else {
-        const base64 = btoa(unescape(encodeURIComponent(svg)));
-        await hostBridge.invokeCommand(
-          'board.export-to-library',
-          {
-            dataBase64: base64,
-            fileName,
-            targetFolderId: options.targetFolderId ?? null,
-          },
-          120_000,
-        );
-      }
-      showToast(translate(locale, 'exportSuccess'));
+  const renderImageToClipboard = useCallback(async (
+    requestedItems?: readonly BoardItem[],
+    requestedBounds?: WorldBounds,
+  ) => {
+    if (visibleItemsRef.current.length === 0) {
+      showToast(translate(localeRef.current, 'renderEmptyToast'));
       return;
     }
-
-    const canvas = await renderBoardToCanvas({
-      items: targetItems,
-      bounds,
-      scale: options.scale,
-      backgroundColor: bgColor,
-      imageElements: imageElsRef.current,
-      videoElements: videoElsRef.current,
-      resolveImageSrc: (imgItem) => (
-        imgItem.source.kind === 'embedded'
-          ? embeddedBlobsRef.current[imgItem.source.attachmentId]?.blobUrl
-          : hostBridge.buildLibraryMediaUrl('source', imgItem.source.assetId)
-      ),
-    });
-    const mime = options.format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const dataUrl = canvas.toDataURL(mime, 0.92);
-    if (options.destination === 'download') {
-      const a = document.createElement('a');
-      a.href = dataUrl;
-      a.download = fileName;
-      a.click();
-    } else {
-      const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-      await hostBridge.invokeCommand(
-        'board.export-to-library',
-        {
-          dataBase64: base64,
-          fileName,
-          targetFolderId: options.targetFolderId ?? null,
-        },
-        120_000,
-      );
+    const targetItems = requestedItems
+      ? [...requestedItems]
+      : selectedIds.size > 0
+        ? visibleItemsRef.current.filter((it) => selectedIds.has(it.id))
+        : visibleItemsRef.current;
+    const bounds = requestedBounds ?? getCombinedBounds(targetItems);
+    if (!bounds) {
+      showToast(translate(localeRef.current, 'renderEmptyToast'));
+      return;
     }
-    showToast(translate(locale, 'exportSuccess'));
-  };
+    try {
+      const bgColor = theme === 'light' ? '#f5f6f8' : '#1b1d22';
+      const canvas = await renderBoardToCanvas({
+        items: targetItems,
+        bounds,
+        scale: 1,
+        padding: 16,
+        backgroundColor: bgColor,
+        imageElements: imageElsRef.current,
+        videoElements: videoElsRef.current,
+        resolveImageSrc: (imgItem) => (
+          imgItem.source.kind === 'embedded'
+            ? embeddedBlobsRef.current[imgItem.source.attachmentId]?.blobUrl
+            : hostBridge.buildLibraryMediaUrl('source', imgItem.source.assetId)
+        ),
+      });
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+      if (!blob) throw new Error('PNG encoding failed');
+      let copied = false;
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied) {
+        const dataUrl = canvas.toDataURL('image/png');
+        hostBridge.copyImageToClipboard(dataUrl);
+      }
+      showToast(translate(localeRef.current, 'renderCopiedToast'));
+    } catch (err) {
+      console.error('[SerpentBoard] renderImageToClipboard failed:', err);
+      showToast(translate(localeRef.current, 'renderFailedToast'));
+    }
+  }, [selectedIds, showToast, theme]);
 
-  const selectedItems = useMemo(
-    () => items.filter((it) => selectedIds.has(it.id)),
-    [items, selectedIds],
+  const visibleItems = useMemo(
+    () => getVisibleBoardItems(items, collapsedFrameIds).map((item) =>
+      item.kind === 'frame' && collapsedFrameIds.has(item.id)
+        ? { ...item, h: getFrameDisplayHeight(item, true) }
+        : item,
+    ),
+    [collapsedFrameIds, items],
   );
+  visibleItemsRef.current = visibleItems;
+  const selectedItems = useMemo(
+    () => visibleItems.filter((it) => selectedIds.has(it.id)),
+    [selectedIds, visibleItems],
+  );
+  const applyVisibleLayout = useCallback((layout: (items: BoardItem[], selectedIds: ReadonlySet<string>) => BoardItem[], activeIds: ReadonlySet<string>): BoardItem[] => {
+    const visibleIds = new Set(visibleItems.map((item) => item.id));
+    const visibleSelection = new Set([...activeIds].filter((id) => visibleIds.has(id)));
+    if (activeIds.size > 0 && visibleSelection.size === 0) return items;
+    const laidOutItems = layout(visibleItems, visibleSelection);
+    const laidOutById = new Map(laidOutItems.map((item) => [item.id, item]));
+    const movedCollapsedFrameMembers = new Map<string, { dx: number; dy: number }>();
+    for (const original of items) {
+      if (original.kind !== 'frame' || !collapsedFrameIds.has(original.id)) continue;
+      const laidOut = laidOutById.get(original.id);
+      if (laidOut?.kind !== 'frame') continue;
+      const dx = laidOut.x - original.x;
+      const dy = laidOut.y - original.y;
+      if (dx === 0 && dy === 0) continue;
+      for (const memberId of getFrameMemberIds(items, original.id)) {
+        const previous = movedCollapsedFrameMembers.get(memberId) ?? { dx: 0, dy: 0 };
+        movedCollapsedFrameMembers.set(memberId, { dx: previous.dx + dx, dy: previous.dy + dy });
+      }
+    }
+    return items.map((original) => {
+      const laidOut = laidOutById.get(original.id);
+      if (!laidOut) {
+        const memberDelta = movedCollapsedFrameMembers.get(original.id);
+        return memberDelta ? moveItemBy(original, memberDelta.dx, memberDelta.dy) : original;
+      }
+      if (laidOut.kind === 'frame' && collapsedFrameIds.has(laidOut.id) && original.kind === 'frame') {
+        return { ...laidOut, h: original.h };
+      }
+      return laidOut;
+    });
+  }, [collapsedFrameIds, items, visibleItems]);
   const singleMediaItem = useMemo(() => {
     if (selectedItems.length !== 1) return null;
     const first = selectedItems[0];
@@ -2686,21 +3134,114 @@ export function App() {
   }, [stageSize.height, stageSize.width, viewport.x, viewport.y, viewport.zoom]);
 
   const frames = useMemo(
-    () => items.filter((it): it is FrameBoardItem => it.kind === 'frame'),
-    [items],
+    () => visibleItems.filter((it): it is FrameBoardItem => it.kind === 'frame'),
+    [visibleItems],
   );
   const mediaItems = useMemo(
-    () => items.filter((it): it is ImageBoardItem | VideoBoardItem | AudioBoardItem => {
+    () => visibleItems.filter((it): it is ImageBoardItem | VideoBoardItem | AudioBoardItem => {
       if (it.hidden || (it.kind !== 'image' && it.kind !== 'video' && it.kind !== 'audio')) return false;
       if (selectedIds.has(it.id)) return true;
       return rectsIntersect(visibleMediaWorld, getItemBounds(it));
     }),
-    [items, selectedIds, visibleMediaWorld],
+    [selectedIds, visibleItems, visibleMediaWorld],
   );
   const annotationItems = useMemo(
-    () => items.filter((it) => it.kind === 'sticky' || it.kind === 'text' || it.kind === 'pin' || it.kind === 'swatch' || it.kind === 'frame'),
-    [items],
+    () => visibleItems.filter((it) => it.kind === 'sticky' || it.kind === 'text' || it.kind === 'pin' || it.kind === 'swatch' || it.kind === 'frame'),
+    [visibleItems],
   );
+  const searchableAssetIds = useMemo(() => [...new Set(items.flatMap((item) =>
+    (item.kind === 'image' || item.kind === 'video' || item.kind === 'audio') && item.source.kind === 'asset'
+      ? [item.source.assetId]
+      : [],
+  ))], [items]);
+  useEffect(() => {
+    if (!boardSearchOpen) return;
+    let cancelled = false;
+    void Promise.all(searchableAssetIds.map(async (assetId) => {
+      try {
+        const result = await hostBridge.invokeCommand<{
+          asset: AssetSummary | null;
+          metadata: { tags?: Array<{ name: string }> };
+        }>('board.get-asset-meta', { assetId });
+        const asset = result.asset ?? linkedAssets[assetId];
+        return [assetId, {
+          displayName: asset?.displayName ?? assetId,
+          tags: result.metadata.tags?.map((tag) => tag.name) ?? [],
+        }] as const;
+      } catch {
+        const asset = linkedAssets[assetId];
+        return [assetId, { displayName: asset?.displayName ?? assetId, tags: [] }] as const;
+      }
+    })).then((entries) => {
+      if (!cancelled) setBoardSearchMetadata(Object.fromEntries(entries));
+    });
+    return () => { cancelled = true; };
+  }, [boardSearchOpen, linkedAssets, searchableAssetIds]);
+
+  const toggleFrameCollapsed = useCallback((frameId: string) => {
+    const wasCollapsed = collapsedFrameIds.has(frameId);
+    setCollapsedFrameIds((previous) => {
+      const next = toggleCollapsedFrame(previous, frameId);
+      return next;
+    });
+    if (!wasCollapsed) {
+      const memberIds = new Set(getFrameMemberIds(itemsRef.current, frameId));
+      setSelectedIds((selected) => new Set([...selected].filter((id) => !memberIds.has(id))));
+    }
+  }, [collapsedFrameIds]);
+
+  const navigateToBoardItem = useCallback((itemId: string) => {
+    const item = itemsRef.current.find((candidate) => candidate.id === itemId);
+    if (!item) return;
+    const ancestorFrameIds = [...collapsedFrameIds].filter((frameId) =>
+      getFrameMemberIds(itemsRef.current, frameId).includes(itemId),
+    );
+    if (ancestorFrameIds.length > 0) {
+      setCollapsedFrameIds((previous) => {
+        const next = new Set(previous);
+        ancestorFrameIds.forEach((frameId) => next.delete(frameId));
+        return next;
+      });
+    }
+    setSelectedIds(new Set([itemId]));
+    const displayItem = item.kind === 'frame' && collapsedFrameIds.has(item.id)
+      ? { ...item, h: getFrameDisplayHeight(item, true) }
+      : item;
+    const bounds = getItemBounds(displayItem);
+    setViewport((current) => ({
+      ...current,
+      x: stageSize.width / 2 - ((bounds.minX + bounds.maxX) / 2) * current.zoom,
+      y: stageSize.height / 2 - ((bounds.minY + bounds.maxY) / 2) * current.zoom,
+    }));
+  }, [collapsedFrameIds, stageSize.height, stageSize.width]);
+
+  const dynamicMediaCount = useMemo(() => visibleItems.filter((item) =>
+    item.kind === 'video' || (item.kind === 'image' && isGifMediaItem(item, item.source.kind === 'asset' ? linkedAssets[item.source.assetId] : undefined)),
+  ).length, [linkedAssets, visibleItems]);
+  const toggleDynamicMedia = useCallback(() => {
+    if (!dynamicMediaPaused) {
+      setResumeDynamicVideoIds(new Set([...videoElsRef.current.entries()]
+        .filter(([, video]) => !video.paused)
+        .map(([id]) => id)));
+      setDynamicMediaPaused(true);
+    } else {
+      setDynamicMediaPaused(false);
+    }
+  }, [dynamicMediaPaused]);
+  const markDynamicVideoResumed = useCallback((id: string) => {
+    setResumeDynamicVideoIds((previous) => {
+      if (!previous.has(id)) return previous;
+      const next = new Set(previous);
+      next.delete(id);
+      return next;
+    });
+  }, []);
+
+  const missingAssetItems = useMemo(() => items.filter((item) => {
+    if ((item.kind !== 'image' && item.kind !== 'video' && item.kind !== 'audio') || item.source.kind !== 'asset') return false;
+    const asset = linkedAssets[item.source.assetId];
+    return !asset || Boolean(asset.deletedAt) || asset.availability === 'missing';
+  }), [items, linkedAssets]);
 
   const isSidebarMode = mountInfo?.viewType !== 'format-viewer';
 
@@ -2728,7 +3269,13 @@ export function App() {
       id: 'export-board',
       label: translate(locale, 'exportBoard'),
       icon: 'export',
-      run: () => setExportModalOpen(true),
+      run: () => void renderImageToClipboard(),
+    },
+    {
+      id: 'board-search',
+      label: translate(locale, 'boardFind'),
+      icon: 'search',
+      run: () => setBoardSearchOpen(true),
     },
     {
       id: 'fit-all',
@@ -2736,7 +3283,7 @@ export function App() {
       shortcut: '⇧1',
       icon: 'search',
       run: () => {
-        const b = getCombinedBounds(itemsRef.current);
+        const b = getCombinedBounds(visibleItemsRef.current);
         if (b) setViewport(fitBoundsInViewport(b, stageSize.width, stageSize.height));
       },
     },
@@ -2756,6 +3303,8 @@ export function App() {
         const order: Array<'dots' | 'grid' | 'none'> = ['dots', 'grid', 'none'];
         const next = order[(order.indexOf(boardDocRef.current.background.pattern) + 1) % order.length]!;
         setBoardDoc({ ...boardDocRef.current, background: { ...boardDocRef.current.background, pattern: next } });
+        editVersionRef.current += 1;
+        setUndoToast(null);
         setSaveState('dirty');
       },
     },
@@ -2790,30 +3339,86 @@ export function App() {
       icon: 'frame',
       run: () => selectTool('frame'),
     },
-  ], [hideUi, locale, saveBoard, selectTool, stageSize.height, stageSize.width]);
+  ], [hideUi, locale, renderImageToClipboard, saveBoard, selectTool, stageSize.height, stageSize.width]);
 
   const contextMenuEntries = useMemo<ContextMenuEntry[]>(() => {
     if (!contextMenu || !boardDoc) return [];
     const activeIds = contextMenu.nodeId && !selectedIds.has(contextMenu.nodeId)
       ? new Set([contextMenu.nodeId])
       : selectedIds;
-    const sel = items.filter((it) => activeIds.has(it.id));
+    const sel = visibleItems.filter((it) => activeIds.has(it.id));
 
     if (sel.length > 0) {
       const entries: ContextMenuEntry[] = [];
+      entries.push(
+        {
+          id: 'ctx-copy',
+          label: translate(locale, 'copyAction'),
+          shortcut: IS_MAC ? '⌘C' : 'Ctrl+C',
+          icon: 'library',
+          onSelect: () => copySelectedToInternalClipboard(activeIds),
+        },
+        {
+          id: 'ctx-duplicate',
+          label: translate(locale, 'duplicateAction'),
+          shortcut: IS_MAC ? '⌘D' : 'Ctrl+D',
+          icon: 'grid-arrange',
+          onSelect: () => {
+            if (copySelectedToInternalClipboard(activeIds)) pasteInternalClipboard(contextMenu.world);
+          },
+        },
+        {
+          id: 'ctx-cut',
+          label: translate(locale, 'cutAction'),
+          shortcut: IS_MAC ? '⌘X' : 'Ctrl+X',
+          icon: 'trash',
+          onSelect: () => { cutSelectedToInternalClipboard(activeIds); },
+          disabled: !sel.some((item) => !item.locked),
+        },
+        {
+          id: 'ctx-paste-selection',
+          label: translate(locale, 'pasteAction'),
+          shortcut: IS_MAC ? '⌘V' : 'Ctrl+V',
+          icon: 'library',
+          onSelect: () => {
+            void handleHostPaste(contextMenu.world).then((handled) => {
+              if (!handled) pasteInternalClipboard(contextMenu.world);
+            });
+          },
+        },
+        {
+          id: 'ctx-render-selection',
+          label: translate(locale, 'renderSelection'),
+          icon: 'export',
+          onSelect: () => void renderImageToClipboard(sel),
+        },
+        { id: 'sep-clipboard', kind: 'separator' },
+      );
       if (sel.length >= 2) {
+        const scalableMediaCount = sel.filter((item) =>
+          !item.locked
+          && !item.hidden
+          && (item.kind === 'image' || item.kind === 'video')
+          && Number.isFinite(item.w)
+          && Number.isFinite(item.h)
+          && item.w > 0
+          && item.h > 0,
+        ).length;
+        const embeddedSelected = sel.filter((item) =>
+          (item.kind === 'image' || item.kind === 'video' || item.kind === 'audio') && item.source.kind === 'embedded',
+        );
         entries.push(
           {
             id: 'ctx-grid',
             label: translate(locale, 'autoArrangeGrid'),
             icon: 'grid-arrange',
-            onSelect: () => commitItems(arrangeItemsAuto(items, activeIds, 'grid'), true),
+            onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => arrangeItemsAuto(layoutItems, layoutIds, 'grid'), activeIds)),
           },
           {
             id: 'ctx-masonry',
             label: translate(locale, 'autoArrangeMasonry'),
             icon: 'masonry',
-            onSelect: () => commitItems(arrangeItemsAuto(items, activeIds, 'masonry'), true),
+            onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => arrangeItemsAuto(layoutItems, layoutIds, 'masonry'), activeIds)),
           },
           {
             id: 'ctx-create-region',
@@ -2824,25 +3429,51 @@ export function App() {
           },
           { id: 'sep-arrange', kind: 'separator' },
           {
-            id: 'ctx-align-row',
-            kind: 'custom',
-            render: () => (
-              <div className="sb-ctx-align-row" title={translate(locale, 'alignGroupLabel')}>
-                <button className="sb-icon-btn sb-icon-btn--sm" onClick={() => { commitItems(alignItems(items, activeIds, 'left'), true); setContextMenu(null); }} title={translate(locale, 'alignLeft')} type="button"><SbIcon name="align-left" size={14} /></button>
-                <button className="sb-icon-btn sb-icon-btn--sm" onClick={() => { commitItems(alignItems(items, activeIds, 'center'), true); setContextMenu(null); }} title={translate(locale, 'alignCenter')} type="button"><SbIcon name="align-center" size={14} /></button>
-                <button className="sb-icon-btn sb-icon-btn--sm" onClick={() => { commitItems(alignItems(items, activeIds, 'right'), true); setContextMenu(null); }} title={translate(locale, 'alignRight')} type="button"><SbIcon name="align-right" size={14} /></button>
-                <button className="sb-icon-btn sb-icon-btn--sm" onClick={() => { commitItems(alignItems(items, activeIds, 'top'), true); setContextMenu(null); }} title={translate(locale, 'alignTop')} type="button"><SbIcon name="align-top" size={14} /></button>
-                <button className="sb-icon-btn sb-icon-btn--sm" onClick={() => { commitItems(alignItems(items, activeIds, 'middle'), true); setContextMenu(null); }} title={translate(locale, 'alignMiddle')} type="button"><SbIcon name="align-middle" size={14} /></button>
-                <button className="sb-icon-btn sb-icon-btn--sm" onClick={() => { commitItems(alignItems(items, activeIds, 'bottom'), true); setContextMenu(null); }} title={translate(locale, 'alignBottom')} type="button"><SbIcon name="align-bottom" size={14} /></button>
-              </div>
-            ),
+            id: 'ctx-align-submenu',
+            kind: 'submenu',
+            label: translate(locale, 'alignGroupLabel'),
+            icon: 'align-left',
+            children: [
+              { id: 'ctx-align-left', label: translate(locale, 'alignLeft'), icon: 'align-left', onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, 'left'), activeIds), true) },
+              { id: 'ctx-align-center', label: translate(locale, 'alignCenter'), icon: 'align-center', onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, 'center'), activeIds), true) },
+              { id: 'ctx-align-right', label: translate(locale, 'alignRight'), icon: 'align-right', onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, 'right'), activeIds), true) },
+              { id: 'ctx-align-top', label: translate(locale, 'alignTop'), icon: 'align-top', onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, 'top'), activeIds), true) },
+              { id: 'ctx-align-middle', label: translate(locale, 'alignMiddle'), icon: 'align-middle', onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, 'middle'), activeIds), true) },
+              { id: 'ctx-align-bottom', label: translate(locale, 'alignBottom'), icon: 'align-bottom', onSelect: () => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, 'bottom'), activeIds), true) },
+              { id: 'sep-align-dist', kind: 'separator' },
+              { id: 'ctx-distribute-h', label: translate(locale, 'distributeH'), icon: 'dist-h', onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => distributeItems(layoutItems, layoutIds, 'horizontal'), activeIds)) },
+              { id: 'ctx-distribute-v', label: translate(locale, 'distributeV'), icon: 'dist-v', onSelect: () => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => distributeItems(layoutItems, layoutIds, 'vertical'), activeIds)) },
+              { id: 'sep-align-scale', kind: 'separator' },
+              { id: 'ctx-scale-width', label: translate(locale, 'uniformWidth'), onSelect: () => { const next = scaleMediaItemsUniform(items, activeIds, 'width'); if (next.some((item, index) => item !== items[index])) commitItems(next, true); }, disabled: scalableMediaCount < 2 },
+              { id: 'ctx-scale-height', label: translate(locale, 'uniformHeight'), onSelect: () => { const next = scaleMediaItemsUniform(items, activeIds, 'height'); if (next.some((item, index) => item !== items[index])) commitItems(next, true); }, disabled: scalableMediaCount < 2 },
+              { id: 'ctx-scale-area', label: translate(locale, 'uniformArea'), onSelect: () => { const next = scaleMediaItemsUniform(items, activeIds, 'area'); if (next.some((item, index) => item !== items[index])) commitItems(next, true); }, disabled: scalableMediaCount < 2 },
+            ],
           },
           { id: 'sep-align', kind: 'separator' },
         );
+        if (embeddedSelected.length > 1) {
+          entries.push({
+            id: 'ctx-batch-save-embedded',
+            label: translate(locale, 'batchSaveToLibrary', { count: embeddedSelected.length }),
+            icon: 'library',
+            onSelect: () => void handleBatchSaveEmbeddedToLibrary(embeddedSelected),
+          });
+        }
       }
 
       if (sel.length === 1) {
         const single = sel[0]!;
+        if (single.kind === 'frame') {
+          const memberIds = new Set(getFrameMemberIds(items, single.id));
+          const frameItems = items.filter((item) => item.id === single.id || memberIds.has(item.id));
+          const storedFrame = items.find((item): item is FrameBoardItem => item.kind === 'frame' && item.id === single.id) ?? single;
+          entries.push({
+            id: 'ctx-render-frame',
+            label: translate(locale, 'renderFrame'),
+            icon: 'export',
+            onSelect: () => void renderImageToClipboard(frameItems, getItemBounds(storedFrame)),
+          });
+        }
         if (single.kind === 'image') {
           entries.push(
             {
@@ -2899,6 +3530,27 @@ export function App() {
         if (entries.length > 0) entries.push({ id: 'sep-single', kind: 'separator' });
       }
 
+      const movedUp = moveSelectedOneLayer(items, activeIds, 'up');
+      const movedDown = moveSelectedOneLayer(items, activeIds, 'down');
+      entries.push(
+        {
+          id: 'ctx-layer-up',
+          label: translate(locale, 'layerUpOne'),
+          shortcut: 'Alt+↑',
+          icon: 'bring-front',
+          disabled: movedUp.every((item, index) => item === items[index]),
+          onSelect: () => commitItems(movedUp, true),
+        },
+        {
+          id: 'ctx-layer-down',
+          label: translate(locale, 'layerDownOne'),
+          shortcut: 'Alt+↓',
+          icon: 'send-back',
+          disabled: movedDown.every((item, index) => item === items[index]),
+          onSelect: () => commitItems(movedDown, true),
+        },
+      );
+
       const allLocked = sel.every((it) => it.locked);
       const hasUnlocked = sel.some((it) => !it.locked);
       entries.push(
@@ -2929,9 +3581,12 @@ export function App() {
                 icon: 'trash' as const,
                 danger: true,
                 onSelect: () => {
-                  const remaining = items.filter((it) => !activeIds.has(it.id) || it.locked);
+                  const deletedItems = items.filter((it) => activeIds.has(it.id) && !it.locked);
+                  const deletedIds = new Set(deletedItems.map((it) => it.id));
+                  const remaining = items.filter((it) => !deletedIds.has(it.id));
                   if (remaining.length !== items.length) {
                     commitItems(remaining, true);
+                    showActionUndo('undoDeleteMessage', deletedItems);
                   }
                   setSelectedIds(new Set());
                 },
@@ -2950,34 +3605,16 @@ export function App() {
         shortcut: IS_MAC ? '⌘V' : 'Ctrl+V',
         icon: 'library',
         onSelect: () => {
-          void hostBridge
-            .invokeCommand<{
-              assets: AssetSummary[];
-              externalFiles?: Array<{ fileName: string; mimeType: string; base64?: string; dataBase64?: string }>;
-            }>('board.paste-clipboard')
-            .then(async (clip) => {
-              const sig = (clip.assets ?? []).map((a) => a.assetId).sort().join(',') || null;
-              const internal = internalClipboardRef.current;
-              if (internal && internal.items.length > 0 && (sig === internal.serpentSigAtCopy || Date.now() - internal.copiedAt < 1500)) {
-                pasteInternalClipboard(menuPasteWorld);
-                return;
-              }
-              if (clip.assets && clip.assets.length > 0) {
-                insertLinkedAssets(clip.assets, menuPasteWorld);
-                showToast(translate(locale, 'pasteAssetsToast', { count: clip.assets.length }));
-              } else {
-                const converted = externalClipboardFilesToFiles(clip.externalFiles);
-                if (converted.length > 0) {
-                  await insertExternalFiles(converted, menuPasteWorld);
-                } else {
-                  pasteInternalClipboard(menuPasteWorld);
-                }
-              }
-            })
-            .catch(() => {
-              pasteInternalClipboard(menuPasteWorld);
-            });
+          void handleHostPaste(menuPasteWorld).then((handled) => {
+            if (!handled) pasteInternalClipboard(menuPasteWorld);
+          });
         },
+      },
+      {
+        id: 'ctx-board-search',
+        label: translate(locale, 'boardFind'),
+        icon: 'search',
+        onSelect: () => setBoardSearchOpen(true),
       },
       {
         id: 'ctx-cmd',
@@ -2991,7 +3628,7 @@ export function App() {
         label: translate(locale, 'fitAll'),
         icon: 'search',
         onSelect: () => {
-          const b = getCombinedBounds(items);
+          const b = getCombinedBounds(visibleItems);
           if (b) setViewport(fitBoundsInViewport(b, stageSize.width, stageSize.height));
         },
       },
@@ -3006,7 +3643,7 @@ export function App() {
         id: 'ctx-export',
         label: translate(locale, 'exportBoard'),
         icon: 'export',
-        onSelect: () => setExportModalOpen(true),
+        onSelect: () => void renderImageToClipboard(),
       },
       { id: 'sep-sidebar', kind: 'separator' as const },
       {
@@ -3018,25 +3655,33 @@ export function App() {
       },
     ];
   }, [
+    applyVisibleLayout,
     boardDoc,
+    commitAutoArrange,
     commitItems,
+    copySelectedToInternalClipboard,
     contextMenu,
     croppingId,
+    cutSelectedToInternalClipboard,
     handleExtractPalette,
+    handleBatchSaveEmbeddedToLibrary,
+    handleHostPaste,
     handleSaveEmbeddedToLibrary,
-    insertExternalFiles,
-    insertLinkedAssets,
     items,
     locale,
     pasteInternalClipboard,
+    renderImageToClipboard,
     selectedIds,
+    showActionUndo,
     showToast,
     stageSize.height,
     stageSize.width,
     updateItem,
+    visibleItems,
   ]);
 
   return (
+    <HoverTipHost>
     <div className="sb-root">
       <header className="sb-topbar">
         <div className="sb-topbar-left">
@@ -3044,8 +3689,8 @@ export function App() {
             <button
               aria-label={translate(locale, 'toggleSidebar')}
               className={`sb-icon-btn${sidebarOpen ? ' is-active' : ''}`}
+              data-hover-tip={translate(locale, 'toggleSidebar')}
               onClick={() => setSidebarOpen((v) => !v)}
-              title={translate(locale, 'toggleSidebar')}
               type="button"
             >
               <SbIcon name="sidebar" size={15} />
@@ -3069,15 +3714,25 @@ export function App() {
               </span>
               <button
                 aria-label={translate(locale, 'saveNow')}
-                className={`sb-mini-btn${saveState === 'dirty' || saveState === 'error' ? ' is-active' : ''}`}
+                className={`sb-icon-btn${saveState === 'dirty' || saveState === 'error' ? ' is-active' : ''}`}
                 disabled={saveState === 'saving'}
                 onClick={() => void saveBoard()}
-                title={translate(locale, 'saveNow')}
+                data-hover-tip={translate(locale, 'saveNow')}
                 type="button"
               >
                 <SbIcon name="save" size={14} />
-                <span>{translate(locale, 'saveShort')}</span>
               </button>
+              <BoardStatusControls
+                countLabel={(count) => translate(locale, 'boardItemCount', { count })}
+                dynamicMediaCount={dynamicMediaCount}
+                dynamicMediaPaused={dynamicMediaPaused}
+                itemCount={items.length}
+                onToggleDynamicMedia={toggleDynamicMedia}
+                pauseAllLabel={translate(locale, 'pauseAllMedia')}
+                resumeAllLabel={translate(locale, 'resumeAllMedia')}
+                showCount
+                showPlayback={false}
+              />
             </>
           )}
         </div>
@@ -3090,10 +3745,12 @@ export function App() {
                 className="sb-icon-btn"
                 disabled={history.past.length === 0}
                 onClick={() => {
+                  setUndoToast(null);
+                  editVersionRef.current += 1;
                   setHistory((prev) => undoHistory(prev));
                   setSaveState('dirty');
                 }}
-                title={translate(locale, 'undo')}
+                data-hover-tip={translate(locale, 'undo')}
                 type="button"
               >
                 <SbIcon name="undo" size={15} />
@@ -3103,10 +3760,12 @@ export function App() {
                 className="sb-icon-btn"
                 disabled={history.future.length === 0}
                 onClick={() => {
+                  setUndoToast(null);
+                  editVersionRef.current += 1;
                   setHistory((prev) => redoHistory(prev));
                   setSaveState('dirty');
                 }}
-                title={translate(locale, 'redo')}
+                data-hover-tip={translate(locale, 'redo')}
                 type="button"
               >
                 <SbIcon name="redo" size={15} />
@@ -3115,10 +3774,10 @@ export function App() {
               <button
                 className="sb-mini-btn sb-zoom-btn"
                 onClick={() => {
-                  const b = getCombinedBounds(items);
+                  const b = getCombinedBounds(visibleItems);
                   if (b) setViewport(fitBoundsInViewport(b, stageSize.width, stageSize.height));
                 }}
-                title={translate(locale, 'fitAll')}
+                data-hover-tip={translate(locale, 'fitAll')}
                 type="button"
               >
                 {Math.round(viewport.zoom * 100)}%
@@ -3127,7 +3786,7 @@ export function App() {
                 aria-label={translate(locale, 'snapGuides')}
                 className={`sb-icon-btn${snapEnabled ? ' is-active' : ''}`}
                 onClick={() => setSnapEnabled((v) => !v)}
-                title={translate(locale, 'snapGuides')}
+                data-hover-tip={translate(locale, 'snapGuides')}
                 type="button"
               >
                 <SbIcon name="magnet" size={15} />
@@ -3146,9 +3805,11 @@ export function App() {
                   const order: Array<'dots' | 'grid' | 'none'> = ['dots', 'grid', 'none'];
                   const next = order[(order.indexOf(boardDoc.background.pattern) + 1) % order.length]!;
                   setBoardDoc({ ...boardDoc, background: { ...boardDoc.background, pattern: next } });
+                  editVersionRef.current += 1;
+                  setUndoToast(null);
                   setSaveState('dirty');
                 }}
-                title={
+                data-hover-tip={
                   boardDoc.background.pattern === 'dots'
                     ? translate(locale, 'gridDots')
                     : boardDoc.background.pattern === 'grid'
@@ -3170,42 +3831,91 @@ export function App() {
               </button>
               <button
                 aria-label={translate(locale, 'tabCommandTitle')}
-                className={`sb-mini-btn sb-cmd-trigger${commandPaletteOpen ? ' is-active' : ''}`}
+                className={`sb-icon-btn sb-cmd-trigger${commandPaletteOpen ? ' is-active' : ''}`}
                 onClick={() => setCommandPaletteOpen((v) => !v)}
-                title={translate(locale, 'tabCommandTitle')}
+                data-hover-tip={translate(locale, 'tabCommandTitle')}
+                data-hover-tip-shortcut="Tab"
                 type="button"
               >
                 <SbIcon name="command" size={14} />
-                <kbd className="sb-kbd">Tab</kbd>
               </button>
               <button
                 aria-label={translate(locale, hideUi ? 'showUi' : 'hideUi')}
                 className={`sb-icon-btn${hideUi ? ' is-active' : ''}`}
                 onClick={() => setHideUi((v) => !v)}
-                title={translate(locale, hideUi ? 'showUi' : 'hideUi')}
+                data-hover-tip={translate(locale, hideUi ? 'showUi' : 'hideUi')}
                 type="button"
               >
                 <SbIcon name={hideUi ? 'eye-off' : 'eye'} size={15} />
               </button>
+              <button
+                aria-label={translate(locale, 'boardFind')}
+                className={`sb-icon-btn${boardSearchOpen ? ' is-active' : ''}`}
+                data-hover-tip={translate(locale, 'boardFind')}
+                data-hover-tip-shortcut={IS_MAC ? '⌘F' : 'Ctrl+F'}
+                onClick={() => setBoardSearchOpen(true)}
+                type="button"
+              >
+                <SbIcon name="search" size={15} />
+              </button>
+              <BoardStatusControls
+                countLabel={(count) => translate(locale, 'boardItemCount', { count })}
+                dynamicMediaCount={dynamicMediaCount}
+                dynamicMediaPaused={dynamicMediaPaused}
+                itemCount={items.length}
+                onToggleDynamicMedia={toggleDynamicMedia}
+                pauseAllLabel={translate(locale, 'pauseAllMedia')}
+                resumeAllLabel={translate(locale, 'resumeAllMedia')}
+                showCount={false}
+                showPlayback
+              />
             </>
           )}
         </div>
 
         <div className="sb-topbar-right">
           {boardDoc && (
-            <button
-              className={`sb-mini-btn${libraryDrawerOpen ? ' is-active' : ''}`}
-              onClick={() => {
-                setHideUi(false);
-                setLibraryDrawerOpen((v) => !v);
-              }}
-              title={translate(locale, 'toggleLibraryDrawer')}
-              type="button"
-            >
-              <SbIcon name="library" size={14} />
-              <span>{translate(locale, 'toggleLibraryDrawer')}</span>
-            </button>
+            <>
+              <button
+                aria-label={translate(locale, selectedIds.size > 0 ? 'renderImageSelected' : 'renderImageBoard')}
+                className="sb-icon-btn"
+                data-hover-tip={translate(locale, selectedIds.size > 0 ? 'renderImageSelected' : 'renderImageBoard')}
+                onClick={() => void renderImageToClipboard()}
+                type="button"
+              >
+                <SbIcon name="export" size={14} />
+              </button>
+              <button
+                className={`sb-mini-btn${libraryDrawerOpen ? ' is-active' : ''}`}
+                data-hover-tip={translate(locale, 'toggleLibraryDrawer')}
+                onClick={() => {
+                  setHideUi(false);
+                  setLibraryDrawerOpen((v) => !v);
+                }}
+                type="button"
+              >
+                <SbIcon name="library" size={14} />
+                <span>{translate(locale, 'toggleLibraryDrawer')}</span>
+              </button>
+              <MissingAssetCountChip
+                count={missingAssetItems.length}
+                label={(count) => translate(locale, 'missingCount', { count })}
+                onJumpToFirst={() => {
+                  const item = missingAssetItems[0];
+                  if (item) navigateToBoardItem(item.id);
+                }}
+              />
+            </>
           )}
+          <button
+            aria-label={translate(locale, 'boardSettings')}
+            className="sb-icon-btn"
+            data-hover-tip={translate(locale, 'boardSettings')}
+            onClick={() => hostBridge.openPluginSettings()}
+            type="button"
+          >
+            <SbIcon name="settings" size={15} />
+          </button>
         </div>
       </header>
 
@@ -3228,6 +3938,7 @@ export function App() {
 
         <main
           className={`sb-stage is-pattern-${boardDoc?.background.pattern ?? 'dots'} is-tool-${activeTool}${isDrawingTool ? ' is-drawing-tool' : ''}${spaceHeld || activeTool === 'hand' ? ' is-panning' : ''}`}
+          data-alt-duplicate={boardDoc && altHeld && !spaceHeld && activeTool === 'select' ? 'true' : undefined}
           onContextMenu={(e) => {
             if (!boardDoc || !stageRef.current) return;
             e.preventDefault();
@@ -3261,7 +3972,7 @@ export function App() {
             if (asset || externalCount > 0) {
               const snapped = computeSnappedDropPlacement({
                 origin: world,
-                otherItems: itemsRef.current,
+                otherItems: visibleItemsRef.current,
                 thresholdWorld: 8 / viewportRef.current.zoom,
                 snapEnabled,
                 asset,
@@ -3285,6 +3996,8 @@ export function App() {
             pointerStagePosRef.current = { x: sx, y: sy };
             if (e.shiftKey && !shiftHeld) setShiftHeld(true);
             else if (!e.shiftKey && shiftHeld) setShiftHeld(false);
+            if (e.altKey && !altHeld) setAltHeld(true);
+            else if (!e.altKey && altHeld) setAltHeld(false);
             if (
               e.shiftKey
               && (activeTool === 'pen' || activeTool === 'highlighter')
@@ -3323,7 +4036,10 @@ export function App() {
               backgroundPosition: `${viewport.x}px ${viewport.y}px`,
               backgroundSize: `${scaledGridSize}px ${scaledGridSize}px`,
               ...(stageCursor ? { cursor: stageCursor } : {}),
-            };
+              ...(boardDoc && altHeld && !spaceHeld && activeTool === 'select'
+                ? { '--sb-dup-cursor': buildDuplicateCursor() }
+                : {}),
+            } as CSSProperties;
           })()}
         >
           {loadingBoard ? (
@@ -3340,6 +4056,8 @@ export function App() {
                 } as CSSProperties}
               >
                 <AnnotationNodes
+                  allItems={items}
+                  collapsedFrameIds={collapsedFrameIds}
                   editingId={editingNodeId}
                   items={annotationItems}
                   locale={locale}
@@ -3351,6 +4069,7 @@ export function App() {
                   }}
                   onPointerDownNode={handleNodePointerDown}
                   onStartResize={handleStartResize}
+                  onToggleFrameCollapse={toggleFrameCollapsed}
                   onUpdateItem={(id, patch, commit) => updateItem(id, patch, commit)}
                   selectedIds={selectedIds}
                 />
@@ -3359,7 +4078,7 @@ export function App() {
                   const linked = item.source.kind === 'asset' ? linkedAssets[item.source.assetId] : undefined;
                   const isAudio = item.kind === 'audio' || (item.kind === 'image' && linked?.mediaType === 'audio');
                   const isGif = item.kind === 'image' && isGifMediaItem(item, linked);
-                  const gifPlaying = isGif && item.autoPlay !== false;
+                  const gifPlaying = isGif && item.autoPlay !== false && !dynamicMediaPaused;
                   const mediaKind = isAudio || item.kind === 'video' || gifPlaying
                     ? 'source'
                     : isGif
@@ -3407,6 +4126,7 @@ export function App() {
 
                   return (
                     <MediaNode
+                      forcePaused={dynamicMediaPaused}
                       isCropping={croppingId === item.id}
                       item={item}
                       key={item.id}
@@ -3421,11 +4141,13 @@ export function App() {
                         }
                       }}
                       onExtractVideoFrame={handleExtractVideoFrame}
+                      onGlobalResumeConsumed={markDynamicVideoResumed}
                       onPointerDownNode={handleNodePointerDown}
                       onStartResize={handleStartResize}
                       onUpdateItem={(id, patch, commit) => updateItem(id, patch, commit)}
                       registerImageEl={registerImageEl}
                       registerVideoEl={registerVideoEl}
+                      resumeAfterGlobalPause={resumeDynamicVideoIds.has(item.id)}
                       selected={selectedIds.has(item.id)}
                       src={src}
                     />
@@ -3433,7 +4155,7 @@ export function App() {
                 })}
 
                 <VectorLayer
-                  allItems={items}
+                  allItems={visibleItems}
                   draftConnector={draftConnector}
                   draftFrame={draftFrame}
                   draftPolylineGuide={
@@ -3536,14 +4258,13 @@ export function App() {
                     <button
                       aria-label={translate(locale, allLocked ? 'unlockLabel' : 'lockLabel')}
                       className={`sb-icon-btn sb-icon-btn--sm${allLocked ? ' is-active' : ''}`}
-                      data-tip={translate(locale, allLocked ? 'unlockLabel' : 'lockLabel')}
+                      data-hover-tip={translate(locale, allLocked ? 'unlockLabel' : 'lockLabel')}
                       onClick={() => {
                         commitItems(
                           items.map((it) => (selectedIds.has(it.id) ? ({ ...it, locked: !allLocked } as BoardItem) : it)),
                           true,
                         );
                       }}
-                      title={translate(locale, allLocked ? 'unlockLabel' : 'lockLabel')}
                       type="button"
                     >
                       <SbIcon name={allLocked ? 'lock' : 'unlock'} size={14} />
@@ -3552,15 +4273,21 @@ export function App() {
                       <button
                         aria-label={translate(locale, 'deleteSelected')}
                         className="sb-icon-btn sb-icon-btn--sm is-danger"
-                        data-tip={translate(locale, 'deleteSelected')}
+                        data-hover-tip={translate(locale, 'deleteSelected')}
                         onClick={() => {
-                          const remaining = items.filter((it) => !selectedIds.has(it.id) || it.locked);
+                          const deletedItems = items.filter((it) =>
+                            selectedIds.has(it.id)
+                            && !it.locked
+                            && visibleItems.some((visible) => visible.id === it.id),
+                          );
+                          const deletedIds = new Set(deletedItems.map((it) => it.id));
+                          const remaining = items.filter((it) => !deletedIds.has(it.id));
                           if (remaining.length !== items.length) {
                             commitItems(remaining, true);
+                            showActionUndo('undoDeleteMessage', deletedItems);
                           }
                           setSelectedIds(new Set());
                         }}
-                        title={translate(locale, 'deleteSelected')}
                         type="button"
                       >
                         <SbIcon name="trash" size={14} />
@@ -3585,7 +4312,7 @@ export function App() {
                   lineEndHead={lineEndHead}
                   lineStartHead={lineStartHead}
                   locale={locale}
-                  onAlign={(mode: AlignMode) => commitItems(alignItems(items, selectedIds, mode), true)}
+                  onAlign={(mode: AlignMode) => commitItems(applyVisibleLayout((layoutItems, layoutIds) => alignItems(layoutItems, layoutIds, mode), selectedIds), true)}
                   onChangeEraserSize={setEraserSize}
                   onChangeFillColor={(c) => {
                     setFillColor(c);
@@ -3688,7 +4415,8 @@ export function App() {
                       if (next.some((it, idx) => it !== items[idx])) commitItems(next, true);
                     }
                   }}
-                  onAutoArrange={(style) => commitItems(arrangeItemsAuto(items, selectedIds, style), true)}
+                  onChangeTextBackground={(patch) => setTextBackground((previous) => ({ ...previous, ...patch }))}
+                  onAutoArrange={(style) => commitAutoArrange(applyVisibleLayout((layoutItems, layoutIds) => arrangeItemsAuto(layoutItems, layoutIds, style), selectedIds))}
                   onExtractPalette={handleExtractPalette}
                   onToggleCrop={(id) => setCroppingId((cur) => (cur === id ? null : id))}
                   onUpdateSelected={(patch, commit = true) => {
@@ -3704,6 +4432,7 @@ export function App() {
                   stageSize={stageSize}
                   strokeColor={strokeColor}
                   strokeWidth={strokeWidth}
+                  textBackground={textBackground}
                   textStyle={textStyle}
                 />
               )}
@@ -3743,7 +4472,7 @@ export function App() {
                       canvasHeight={stageSize.height}
                       canvasWidth={stageSize.width}
                       collapseTitle={translate(locale, 'collapseLabel')}
-                      items={items}
+                      items={visibleItems}
                       onCollapse={() => setShowMinimap(false)}
                       onJumpToWorld={(wx, wy) => {
                         setViewport((vp) => ({
@@ -3787,6 +4516,46 @@ export function App() {
                 }}
                 open={commandPaletteOpen}
               />
+              <BoardSearchPanel
+                items={items}
+                labels={{
+                  title: translate(locale, 'boardFind'),
+                  placeholder: translate(locale, 'boardFindPlaceholder'),
+                  sections: translate(locale, 'boardSections'),
+                  results: translate(locale, 'boardResults'),
+                  close: translate(locale, 'cancel'),
+                  noSections: translate(locale, 'boardNoSections'),
+                  noResults: translate(locale, 'boardNoResults'),
+                  searchHint: translate(locale, 'boardFindHint'),
+                  memberCount: (count) => translate(locale, 'frameMemberCount', { count }),
+                }}
+                mediaMetadata={boardSearchMetadata}
+                onClose={() => setBoardSearchOpen(false)}
+                onNavigate={navigateToBoardItem}
+                open={boardSearchOpen}
+              />
+              {undoToast && (
+                <ActionUndoToast
+                  actionKey={undoToast.actionKey}
+                  affectedCount={undoToast.affectedCount}
+                  formatMessage={({ affectedCount, outsideViewportCount }) =>
+                    translate(locale, undoToast.messageKey, { count: affectedCount, outside: outsideViewportCount })
+                  }
+                  onDismiss={() => setUndoToast(null)}
+                  onUndo={() => {
+                    setUndoToast(null);
+                    if (editVersionRef.current !== undoToast.editVersion) return;
+                    setHistory((previous) => {
+                      if (previous.past.length === 0) return previous;
+                      editVersionRef.current += 1;
+                      setSaveState('dirty');
+                      return undoHistory(previous);
+                    });
+                  }}
+                  outsideViewportCount={undoToast.outsideViewportCount}
+                  undoLabel={translate(locale, 'undoNow')}
+                />
+              )}
             </>
           )}
 
@@ -3808,17 +4577,6 @@ export function App() {
           />
         )}
       </div>
-
-      <ExportModal
-        defaultFolderId={activeBoardAsset?.managedFolderId ?? null}
-        folders={folders}
-        frames={frames}
-        hasSelection={selectedIds.size > 0}
-        locale={locale}
-        onClose={() => setExportModalOpen(false)}
-        onExport={handleExport}
-        open={exportModalOpen}
-      />
 
       {pendingBoardSwitch && (
         <div className="sb-modal-backdrop" onMouseDown={() => setPendingBoardSwitch(null)}>
@@ -3868,5 +4626,6 @@ export function App() {
         </div>
       )}
     </div>
+    </HoverTipHost>
   );
 }

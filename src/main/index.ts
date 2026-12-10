@@ -180,8 +180,47 @@ interface PluginSetupContextLike {
 const MAX_PROVIDER_MEDIA_BYTES = 480 * 1024;
 const READ_CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_CACHED_BOARD_ARCHIVES = 6;
-const MAX_EXTERNAL_PASTE_FILES = 20;
-const MAX_EXTERNAL_PASTE_FILE_BYTES = 30 * 1024 * 1024;
+const MAX_EXTERNAL_PASTE_FILES = 500;
+// The clipboard command returns one JSON payload. Bound the aggregate raw bytes
+// so Base64 expansion and per-file metadata stay under the Host's 32 MiB limit.
+const MAX_EMBEDDED_PASTE_BYTES = 20 * 1024 * 1024;
+const MAX_EMBEDDED_IMAGE_BYTES = MAX_EMBEDDED_PASTE_BYTES;
+const MAX_EMBEDDED_VIDEO_BYTES = MAX_EMBEDDED_PASTE_BYTES;
+const MAX_EMBEDDED_AUDIO_BYTES = MAX_EMBEDDED_PASTE_BYTES;
+
+type ExternalPasteSkipReason =
+  | 'paste-limit'
+  | 'unsupported-format'
+  | 'not-a-file'
+  | 'empty-file'
+  | 'unreadable-file'
+  | 'embedded-image-too-large'
+  | 'embedded-video-too-large'
+  | 'embedded-audio-too-large'
+  | 'embedded-paste-budget-exceeded';
+
+interface ExternalPasteSkip {
+  fileName: string;
+  reason: ExternalPasteSkipReason;
+  byteSize?: number;
+  limitBytes?: number;
+}
+
+function embeddedPasteLimitForMime(mimeType: string): {
+  reason: ExternalPasteSkipReason;
+  maxBytes: number;
+} | null {
+  if (mimeType.startsWith('image/')) {
+    return { reason: 'embedded-image-too-large', maxBytes: MAX_EMBEDDED_IMAGE_BYTES };
+  }
+  if (mimeType.startsWith('video/')) {
+    return { reason: 'embedded-video-too-large', maxBytes: MAX_EMBEDDED_VIDEO_BYTES };
+  }
+  if (mimeType.startsWith('audio/')) {
+    return { reason: 'embedded-audio-too-large', maxBytes: MAX_EMBEDDED_AUDIO_BYTES };
+  }
+  return null;
+}
 
 const EXTERNAL_MEDIA_MIME_BY_EXT: Record<string, string> = {
   '.png': 'image/png',
@@ -758,7 +797,13 @@ export async function setup(context: PluginSetupContextLike): Promise<void> {
     };
   });
 
-  serpent.commands.register('board.paste-clipboard', async () => {
+  serpent.commands.register('board.paste-clipboard', async (ctx) => {
+    const input = (ctx.input ?? {}) as {
+      checkAssetsOnly?: boolean;
+      /** Pass the current board setting explicitly to avoid a stale storage read during a paste. */
+      pasteExternalAsLibraryAsset?: boolean;
+      targetFolderId?: string | null;
+    };
     const result = await serpent.clipboard.readAssets();
     const assets = result.assets
       .map((item) => normalizeAssetSummary(item))
@@ -770,24 +815,132 @@ export async function setup(context: PluginSetupContextLike): Promise<void> {
       base64: string;
       byteSize: number;
     }> = [];
-    if (assets.length === 0 && Array.isArray(result.externalFilePaths) && result.externalFilePaths.length > 0) {
-      for (const filePath of result.externalFilePaths.slice(0, MAX_EXTERNAL_PASTE_FILES)) {
-        if (typeof filePath !== 'string' || !filePath) continue;
+    const importedAssets: AssetSummaryLike[] = [];
+    const externalFileSkips: ExternalPasteSkip[] = [];
+    let externalFileImportStatus: string | null = null;
+    let externalFileImportRequestedCount = 0;
+    let externalFileSkipCount = 0;
+    let embeddedBytesTotal = 0;
+    const recordSkip = (skip: ExternalPasteSkip): void => {
+      externalFileSkipCount += 1;
+      // Keep command responses bounded even if a clipboard provider returns an unexpectedly large list.
+      if (externalFileSkips.length < MAX_EXTERNAL_PASTE_FILES) externalFileSkips.push(skip);
+    };
+
+    if (!input.checkAssetsOnly && assets.length === 0 && Array.isArray(result.externalFilePaths) && result.externalFilePaths.length > 0) {
+      const asLibraryAsset = typeof input.pasteExternalAsLibraryAsset === 'boolean'
+        ? input.pasteExternalAsLibraryAsset
+        : await serpent.storage.get('setting.paste-external-as-library-asset', { scope: 'library' })
+          .then((value) => value === true)
+          .catch(() => false);
+      const filePaths = result.externalFilePaths;
+      const librarySourcePaths: string[] = [];
+
+      for (let index = 0; index < filePaths.length; index += 1) {
+        const filePath = filePaths[index];
+        if (index >= MAX_EXTERNAL_PASTE_FILES) {
+          recordSkip({
+            fileName: typeof filePath === 'string' && filePath ? path.basename(filePath) : `第 ${index + 1} 个文件`,
+            reason: 'paste-limit',
+          });
+          continue;
+        }
+        if (typeof filePath !== 'string' || !filePath) {
+          recordSkip({ fileName: `第 ${index + 1} 个文件`, reason: 'unreadable-file' });
+          continue;
+        }
+
+        const fileName = path.basename(filePath);
         const ext = path.extname(filePath).toLowerCase();
         const mimeType = EXTERNAL_MEDIA_MIME_BY_EXT[ext];
-        if (!mimeType) continue;
+        if (!mimeType) {
+          recordSkip({ fileName, reason: 'unsupported-format' });
+          continue;
+        }
         try {
           const info = await stat(filePath);
-          if (!info.isFile() || info.size <= 0 || info.size > MAX_EXTERNAL_PASTE_FILE_BYTES) continue;
+          if (!info.isFile()) {
+            recordSkip({ fileName, reason: 'not-a-file' });
+            continue;
+          }
+          if (info.size <= 0) {
+            recordSkip({ fileName, reason: 'empty-file', byteSize: info.size });
+            continue;
+          }
+          if (asLibraryAsset) {
+            // Delegate the source file directly to Serpent's import pipeline. This keeps
+            // large link-mode media out of the plugin's base64 IPC payload.
+            librarySourcePaths.push(filePath);
+            continue;
+          }
+          const limit = embeddedPasteLimitForMime(mimeType);
+          if (limit && info.size > limit.maxBytes) {
+            recordSkip({
+              fileName,
+              reason: limit.reason,
+              byteSize: info.size,
+              limitBytes: limit.maxBytes,
+            });
+            continue;
+          }
+          if (embeddedBytesTotal + info.size > MAX_EMBEDDED_PASTE_BYTES) {
+            recordSkip({
+              fileName,
+              reason: 'embedded-paste-budget-exceeded',
+              byteSize: info.size,
+              limitBytes: MAX_EMBEDDED_PASTE_BYTES - embeddedBytesTotal,
+            });
+            continue;
+          }
           const bytes = await readFile(filePath);
+          // Recheck the bytes read in case the clipboard source changed after stat().
+          if (limit && bytes.length > limit.maxBytes) {
+            recordSkip({
+              fileName,
+              reason: limit.reason,
+              byteSize: bytes.length,
+              limitBytes: limit.maxBytes,
+            });
+            continue;
+          }
+          if (bytes.length === 0) {
+            recordSkip({ fileName, reason: 'empty-file', byteSize: 0 });
+            continue;
+          }
+          if (embeddedBytesTotal + bytes.length > MAX_EMBEDDED_PASTE_BYTES) {
+            recordSkip({
+              fileName,
+              reason: 'embedded-paste-budget-exceeded',
+              byteSize: bytes.length,
+              limitBytes: MAX_EMBEDDED_PASTE_BYTES - embeddedBytesTotal,
+            });
+            continue;
+          }
+          embeddedBytesTotal += bytes.length;
           externalFiles.push({
-            fileName: path.basename(filePath),
+            fileName,
             mimeType,
             base64: bytes.toString('base64'),
             byteSize: bytes.length,
           });
         } catch {
-          // Ignore inaccessible or transient clipboard paths.
+          recordSkip({ fileName, reason: 'unreadable-file' });
+        }
+      }
+
+      if (asLibraryAsset && librarySourcePaths.length > 0) {
+        externalFileImportRequestedCount = librarySourcePaths.length;
+        const importResult = await serpent.files.import({
+          sourceKind: 'files',
+          sourcePaths: librarySourcePaths,
+          ...(input.targetFolderId ? { targetFolderId: input.targetFolderId } : {}),
+        });
+        externalFileImportStatus = importResult.status;
+        for (const rawAsset of importResult.completion?.assets ?? []) {
+          const imported = normalizeAssetSummary(rawAsset);
+          if (imported && !imported.deletedAt && imported.availability === 'available') {
+            importedAssets.push(imported);
+          }
         }
       }
     }
@@ -796,6 +949,11 @@ export async function setup(context: PluginSetupContextLike): Promise<void> {
       libraryId: result.libraryId,
       assets,
       externalFiles,
+      importedAssets,
+      externalFileImportStatus,
+      externalFileImportRequestedCount,
+      externalFileSkips,
+      externalFileSkipCount,
     };
   });
 
@@ -950,21 +1108,16 @@ export async function setup(context: PluginSetupContextLike): Promise<void> {
   });
 
   serpent.commands.register('board.get-settings', async () => {
-    const [showGrid, snapToGuides, autoSaveIntervalMs, pasteExternalAsLibraryAsset] = await Promise.all([
+    const [showGrid, snapToGuides, autoSaveOnEdit, pasteExternalAsLibraryAsset] = await Promise.all([
       serpent.storage.get('setting.show-grid', { scope: 'library' }).catch(() => null),
       serpent.storage.get('setting.snap-to-guides', { scope: 'library' }).catch(() => null),
-      serpent.storage.get('setting.auto-save-interval-ms', { scope: 'library' }).catch(() => null),
+      serpent.storage.get('setting.auto-save-on-edit', { scope: 'library' }).catch(() => null),
       serpent.storage.get('setting.paste-external-as-library-asset', { scope: 'library' }).catch(() => null),
     ]);
     return {
       showGrid: typeof showGrid === 'boolean' ? showGrid : true,
       snapToGuides: typeof snapToGuides === 'boolean' ? snapToGuides : true,
-      autoSaveIntervalMs:
-        typeof autoSaveIntervalMs === 'number' && Number.isFinite(autoSaveIntervalMs)
-          ? Math.max(0, autoSaveIntervalMs)
-          : typeof autoSaveIntervalMs === 'string' && Number.isFinite(Number(autoSaveIntervalMs))
-            ? Math.max(0, Number(autoSaveIntervalMs))
-            : 0,
+      autoSaveOnEdit: typeof autoSaveOnEdit === 'boolean' ? autoSaveOnEdit : false,
       pasteExternalAsLibraryAsset: typeof pasteExternalAsLibraryAsset === 'boolean' ? pasteExternalAsLibraryAsset : false,
     };
   });

@@ -384,7 +384,12 @@ describe('SerpentBoard plugin entry', () => {
     expect(replaceAttempt).toBe(2);
     const settingsRes = (await commands.get('board.get-settings')!({
       targetLibraryId: 'lib-1',
-    })) as { autoSaveIntervalMs: number };
-    expect(settingsRes.autoSaveIntervalMs).toBe(0);
+    })) as { autoSaveOnEdit: boolean };
+    expect(settingsRes.autoSaveOnEdit).toBe(false);
+    const clipOnlyRes = (await commands.get('board.paste-clipboard')!({
+      targetLibraryId: 'lib-1',
+      input: { checkAssetsOnly: true },
+    })) as { externalFiles: unknown[] };
+    expect(clipOnlyRes.externalFiles).toEqual([]);
   });
 });

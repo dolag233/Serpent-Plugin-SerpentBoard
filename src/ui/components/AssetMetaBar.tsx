@@ -150,9 +150,9 @@ export function AssetMetaBar({
       <button
         aria-label={translate(locale, 'metaPanelTitle')}
         className="sb-icon-btn sb-meta-collapsed-btn"
+        data-hover-tip={translate(locale, 'metaPanelTitle')}
         onClick={() => setCollapsed(false)}
         onMouseDown={(e) => e.stopPropagation()}
-        title={translate(locale, 'metaPanelTitle')}
         type="button"
       >
         <SbIcon name="info" size={15} />
@@ -213,8 +213,8 @@ export function AssetMetaBar({
             <button
               aria-label={translate(locale, 'collapseLabel')}
               className="sb-icon-btn sb-icon-btn--sm"
+              data-hover-tip={translate(locale, 'collapseLabel')}
               onClick={() => setCollapsed(true)}
-              title={translate(locale, 'collapseLabel')}
               type="button"
             >
               <SbIcon name="minus" size={12} />
@@ -223,15 +223,15 @@ export function AssetMetaBar({
         </div>
 
         {palette.length > 0 && (
-          <div className="sb-meta-palette" title={translate(locale, 'dominantColorsLabel')}>
+          <div className="sb-meta-palette" data-hover-tip={translate(locale, 'dominantColorsLabel')}>
             {palette.slice(0, 7).map((hex, idx) => (
               <button
                 aria-label={hex}
                 className="sb-meta-palette-seg"
+                data-hover-tip={hex}
                 key={`${hex}-${idx}`}
                 onClick={() => onCopyColor?.(hex)}
                 style={{ backgroundColor: hex }}
-                title={hex}
                 type="button"
               />
             ))}
@@ -283,8 +283,8 @@ export function AssetMetaBar({
           <button
             aria-label={translate(locale, 'collapseLabel')}
             className="sb-icon-btn sb-icon-btn--sm"
+            data-hover-tip={translate(locale, 'collapseLabel')}
             onClick={() => setCollapsed(true)}
-            title={translate(locale, 'collapseLabel')}
             type="button"
           >
             <SbIcon name="minus" size={12} />
@@ -293,15 +293,15 @@ export function AssetMetaBar({
       </div>
 
       {palette.length > 0 && (
-        <div className="sb-meta-palette" title={translate(locale, 'dominantColorsLabel')}>
+        <div className="sb-meta-palette" data-hover-tip={translate(locale, 'dominantColorsLabel')}>
           {palette.slice(0, 7).map((hex, idx) => (
             <button
               aria-label={hex}
               className="sb-meta-palette-seg"
+              data-hover-tip={hex}
               key={`${hex}-${idx}`}
               onClick={() => onCopyColor?.(hex)}
               style={{ backgroundColor: hex }}
-              title={hex}
               type="button"
             />
           ))}
@@ -326,7 +326,9 @@ export function AssetMetaBar({
         <div className="sb-stars">
           {[1, 2, 3, 4, 5].map((star) => (
             <button
+              aria-label={`${translate(locale, 'ratingLabel')} ${star}/5`}
               className={`sb-star-btn${(meta?.rating ?? asset.rating) >= star ? ' is-filled' : ''}`}
+              data-hover-tip={`${translate(locale, 'ratingLabel')} ${star}/5`}
               key={star}
               onClick={() => void setRating(star)}
               type="button"
@@ -342,7 +344,12 @@ export function AssetMetaBar({
           {(meta?.tags ?? []).map((tag) => (
             <span className="sb-tag-chip" key={tag.tagId}>
               <span>{tag.name}</span>
-              <button aria-label="Remove tag" onClick={() => void removeTag(tag.tagId)} type="button">
+              <button
+                aria-label={translate(locale, 'deleteLabel')}
+                data-hover-tip={translate(locale, 'deleteLabel')}
+                onClick={() => void removeTag(tag.tagId)}
+                type="button"
+              >
                 <SbIcon name="close" size={11} />
               </button>
             </span>

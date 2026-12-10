@@ -149,10 +149,38 @@ function loadOffscreenImage(src: string): Promise<HTMLImageElement | null> {
   });
 }
 
+export function computeOriginalResolutionScale(input: {
+  items: readonly BoardItem[];
+  imageElements: ReadonlyMap<string, HTMLImageElement>;
+  bounds: WorldBounds;
+  padding?: number;
+  maxCanvasDim?: number;
+}): number {
+  const padding = input.padding ?? 16;
+  const maxDim = input.maxCanvasDim ?? 16384;
+  let desiredScale = 1;
+  for (const item of input.items) {
+    if (item.hidden || item.kind !== 'image') continue;
+    const el = input.imageElements.get(item.id);
+    if (!el || !el.complete || el.naturalWidth <= 0 || el.naturalHeight <= 0) continue;
+    const crop = item.crop ?? { x: 0, y: 0, w: 1, h: 1 };
+    const srcW = Math.max(1, crop.w * el.naturalWidth);
+    const srcH = Math.max(1, crop.h * el.naturalHeight);
+    const ratio = Math.max(srcW / Math.max(1, item.w), srcH / Math.max(1, item.h));
+    if (Number.isFinite(ratio) && ratio > desiredScale) {
+      desiredScale = ratio;
+    }
+  }
+  const totalW = Math.max(1, input.bounds.width + padding * 2);
+  const totalH = Math.max(1, input.bounds.height + padding * 2);
+  const safeCap = Math.min(maxDim / totalW, maxDim / totalH);
+  return Math.max(0.1, Math.min(desiredScale, safeCap));
+}
+
 export async function renderBoardToCanvas(input: {
   items: readonly BoardItem[];
   bounds?: WorldBounds | null;
-  scale?: number;
+  scale?: number | 'original';
   backgroundColor?: string;
   imageElements: ReadonlyMap<string, HTMLImageElement>;
   videoElements: ReadonlyMap<string, HTMLVideoElement>;
@@ -168,19 +196,24 @@ export async function renderBoardToCanvas(input: {
     width: 640,
     height: 420,
   };
-  const scale = input.scale ?? 1;
-  const width = Math.max(64, Math.min(8192, Math.round((bounds.width + padding * 2) * scale)));
-  const height = Math.max(64, Math.min(8192, Math.round((bounds.height + padding * 2) * scale)));
 
   const resolvedImages = new Map<string, HTMLImageElement>(input.imageElements);
   if (input.resolveImageSrc) {
-    const missingImages = input.items.filter(
-      (it): it is Extract<BoardItem, { kind: 'image' }> =>
-        !it.hidden && it.kind === 'image' && !resolvedImages.get(it.id)?.complete,
+    const needImages = input.items.filter(
+      (it): it is Extract<BoardItem, { kind: 'image' }> => {
+        if (it.hidden || it.kind !== 'image') return false;
+        const cur = resolvedImages.get(it.id);
+        if (!cur || !cur.complete) return true;
+        if (input.scale === 'original') {
+          const expectedSrc = input.resolveImageSrc!(it);
+          return Boolean(expectedSrc && cur.src !== expectedSrc);
+        }
+        return false;
+      },
     );
-    if (missingImages.length > 0) {
+    if (needImages.length > 0) {
       const loaded = await Promise.all(
-        missingImages.map(async (it) => {
+        needImages.map(async (it) => {
           const src = input.resolveImageSrc!(it);
           if (!src) return null;
           const el = await loadOffscreenImage(src);
@@ -192,6 +225,19 @@ export async function renderBoardToCanvas(input: {
       }
     }
   }
+
+  const maxDim = 16384;
+  const scale = input.scale === 'original'
+    ? computeOriginalResolutionScale({
+        items: input.items,
+        imageElements: resolvedImages,
+        bounds,
+        padding,
+        maxCanvasDim: maxDim,
+      })
+    : (input.scale ?? 1);
+  const width = Math.max(64, Math.min(maxDim, Math.round((bounds.width + padding * 2) * scale)));
+  const height = Math.max(64, Math.min(maxDim, Math.round((bounds.height + padding * 2) * scale)));
 
   const canvas = document.createElement('canvas');
   canvas.width = width;

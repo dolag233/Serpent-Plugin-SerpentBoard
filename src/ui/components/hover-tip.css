@@ -1,0 +1,40 @@
+.sb-hover-tip {
+  position: fixed;
+  z-index: 10000;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 5px 8px;
+  border: 1px solid var(--sb-hairline);
+  border-radius: 7px;
+  background: var(--sb-overlay);
+  color: var(--sb-text);
+  box-shadow: var(--sb-shadow);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+}
+
+.sb-hover-tip--above {
+  transform: translate(-50%, -100%);
+}
+
+.sb-hover-tip--below {
+  transform: translateX(-50%);
+}
+
+.sb-hover-tip kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--sb-hairline);
+  border-radius: 4px;
+  background: var(--sb-raised);
+  color: var(--sb-secondary);
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.2;
+}

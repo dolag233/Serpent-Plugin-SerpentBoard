@@ -34,3 +34,16 @@ export function buildCircleCursor(
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${svgSize}" height="${svgSize}" viewBox="0 0 ${svgSize} ${svgSize}">${innerSvg}</svg>`;
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${Math.round(center)} ${Math.round(center)}, crosshair`;
 }
+
+/**
+ * Builds a classic dual-pointer ("Alt+drag duplicate") SVG cursor with a crisp
+ * dark primary pointer paired with an offset light duplicate pointer.
+ */
+export function buildDuplicateCursor(): string {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 28 28">' +
+    '<path d="M10 8v15l3.6-3.4 2.4 4.8 2.1-1-2.4-4.7 4.7-.5L10 8Z" fill="#ffffff" stroke="#0f172a" stroke-width="1.4" stroke-linejoin="round" />' +
+    '<path d="M3 2v16l4-3.8 2.6 5.2 2.2-1-2.6-5.2 5-.5L3 2Z" fill="#0f172a" stroke="#ffffff" stroke-width="1.4" stroke-linejoin="round" />' +
+    '</svg>';
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") 3 2, copy`;
+}

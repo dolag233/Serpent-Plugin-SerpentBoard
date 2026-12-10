@@ -1,6 +1,7 @@
 import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 
 import { resolveAnchorPoint, type SnapGuide } from '../canvas/layout';
+import { shouldPrioritizeItemDragFromHandle } from '../canvas/hit-testing';
 import { getItemBounds, type WorldBounds } from '../canvas/viewport';
 import type {
   BoardItem,
@@ -179,22 +180,32 @@ export function VectorLayer({
   ) => (
     <>
       {handles.map((h) => (
-        <circle
-          cx={h.x}
-          cy={h.y}
-          fill="#ffffff"
-          key={h.id}
-          onMouseDown={(e) => {
-            if (e.button !== 0) return;
-            e.preventDefault();
-            e.stopPropagation();
-            onStartVectorResize(e, targetItem, h.id);
-          }}
-          r={boxHandleHalf}
-          stroke="#3b82f6"
-          strokeWidth={1.5 * invZoom}
-          style={{ cursor: h.cursor }}
-        />
+        <g key={h.id}>
+          <circle
+            cx={h.x}
+            cy={h.y}
+            fill="transparent"
+            pointerEvents="all"
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onStartVectorResize(e, targetItem, h.id);
+            }}
+            r={12 * invZoom}
+            style={{ cursor: h.cursor }}
+          />
+          <circle
+            cx={h.x}
+            cy={h.y}
+            fill="#ffffff"
+            pointerEvents="none"
+            r={boxHandleHalf}
+            stroke="#3b82f6"
+            strokeWidth={1.5 * invZoom}
+          />
+        </g>
       ))}
     </>
   );
@@ -209,56 +220,43 @@ export function VectorLayer({
     midY: number,
   ) => (
     <>
-      <circle
-        cx={x1}
-        cy={y1}
-        fill="#3b82f6"
-        onMouseDown={(e) => {
-          if (e.button !== 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          onStartLineHandleDrag(e, item, 'start');
-        }}
-        r={handleR}
-        stroke="#ffffff"
-        strokeWidth={1.5 * invZoom}
-        style={{ cursor: 'grab' }}
-      />
-      <circle
-        cx={midX}
-        cy={midY}
-        fill="#3b82f6"
-        onDoubleClick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onResetLineCurve(item);
-        }}
-        onMouseDown={(e) => {
-          if (e.button !== 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          onStartLineHandleDrag(e, item, 'mid');
-        }}
-        r={handleR * 1.15}
-        stroke="#ffffff"
-        strokeWidth={1.5 * invZoom}
-        style={{ cursor: 'grab' }}
-      />
-      <circle
-        cx={x2}
-        cy={y2}
-        fill="#3b82f6"
-        onMouseDown={(e) => {
-          if (e.button !== 0) return;
-          e.preventDefault();
-          e.stopPropagation();
-          onStartLineHandleDrag(e, item, 'end');
-        }}
-        r={handleR}
-        stroke="#ffffff"
-        strokeWidth={1.5 * invZoom}
-        style={{ cursor: 'grab' }}
-      />
+      {([
+        { id: 'start', x: x1, y: y1 },
+        { id: 'mid', x: midX, y: midY },
+        { id: 'end', x: x2, y: y2 },
+      ] as const).map(({ id, x, y }) => (
+        <g key={id}>
+          <circle
+            cx={x}
+            cy={y}
+            fill="transparent"
+            pointerEvents="all"
+            onDoubleClick={id === 'mid' ? (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onResetLineCurve(item);
+            } : undefined}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              onStartLineHandleDrag(e, item, id);
+            }}
+            r={12 * invZoom}
+            style={{ cursor: 'grab' }}
+          />
+          <circle
+            cx={x}
+            cy={y}
+            fill="#3b82f6"
+            pointerEvents="none"
+            r={id === 'mid' ? handleR * 1.15 : handleR}
+            stroke="#ffffff"
+            strokeWidth={1.5 * invZoom}
+          />
+        </g>
+      ))}
     </>
   );
 

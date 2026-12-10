@@ -11,6 +11,8 @@ import {
   constrainDragDeltaAxis,
   filterUnlockedSelectionIds,
 } from '../src/ui/canvas/modifiers';
+import { buildDuplicateCursor } from '../src/ui/canvas/cursors';
+import { computeOriginalResolutionScale } from '../src/ui/canvas/export';
 import { classifyBoardWheelGesture, getItemBounds, type BoardWheelSessionState } from '../src/ui/canvas/viewport';
 import type { AssetSummary, BoardItem } from '../src/ui/types';
 
@@ -269,5 +271,34 @@ describe('SerpentBoard modifier geometry & selection helpers', () => {
         1000,
       ),
     ).toBe('zoom');
+  });
+
+  it('computes original resolution scale from native image dimensions and builds duplicate cursor', () => {
+    const imgItem: BoardItem = {
+      id: 'img-1',
+      kind: 'image',
+      x: 0,
+      y: 0,
+      w: 500,
+      h: 250,
+      rotation: 0,
+      opacity: 1,
+      flipX: false,
+      flipY: false,
+      source: { kind: 'asset', assetId: 'a1' },
+      zIndex: 1,
+      createdAt: '',
+    };
+    const fakeImages = new Map<string, HTMLImageElement>([
+      ['img-1', { complete: true, naturalWidth: 2000, naturalHeight: 1000 } as HTMLImageElement],
+    ]);
+    const scale = computeOriginalResolutionScale({
+      items: [imgItem],
+      imageElements: fakeImages,
+      bounds: { minX: 0, minY: 0, maxX: 500, maxY: 250, width: 500, height: 250 },
+      padding: 16,
+    });
+    expect(scale).toBeCloseTo(4);
+    expect(buildDuplicateCursor()).toContain('data:image/svg+xml');
   });
 });

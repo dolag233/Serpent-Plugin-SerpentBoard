@@ -383,8 +383,23 @@ function createFallbackBoardPng() {
 var MAX_PROVIDER_MEDIA_BYTES = 480 * 1024;
 var READ_CHUNK_BYTES = 8 * 1024 * 1024;
 var MAX_CACHED_BOARD_ARCHIVES = 6;
-var MAX_EXTERNAL_PASTE_FILES = 20;
-var MAX_EXTERNAL_PASTE_FILE_BYTES = 30 * 1024 * 1024;
+var MAX_EXTERNAL_PASTE_FILES = 500;
+var MAX_EMBEDDED_PASTE_BYTES = 20 * 1024 * 1024;
+var MAX_EMBEDDED_IMAGE_BYTES = MAX_EMBEDDED_PASTE_BYTES;
+var MAX_EMBEDDED_VIDEO_BYTES = MAX_EMBEDDED_PASTE_BYTES;
+var MAX_EMBEDDED_AUDIO_BYTES = MAX_EMBEDDED_PASTE_BYTES;
+function embeddedPasteLimitForMime(mimeType) {
+  if (mimeType.startsWith("image/")) {
+    return { reason: "embedded-image-too-large", maxBytes: MAX_EMBEDDED_IMAGE_BYTES };
+  }
+  if (mimeType.startsWith("video/")) {
+    return { reason: "embedded-video-too-large", maxBytes: MAX_EMBEDDED_VIDEO_BYTES };
+  }
+  if (mimeType.startsWith("audio/")) {
+    return { reason: "embedded-audio-too-large", maxBytes: MAX_EMBEDDED_AUDIO_BYTES };
+  }
+  return null;
+}
 var EXTERNAL_MEDIA_MIME_BY_EXT = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
@@ -846,34 +861,137 @@ async function setup(context) {
       updatedAt: docToSave.updatedAt
     };
   });
-  serpent.commands.register("board.paste-clipboard", async () => {
+  serpent.commands.register("board.paste-clipboard", async (ctx) => {
+    const input = ctx.input ?? {};
     const result = await serpent.clipboard.readAssets();
     const assets = result.assets.map((item) => normalizeAssetSummary(item)).filter((item) => Boolean(item && !item.deletedAt && item.availability === "available"));
     const externalFiles = [];
-    if (assets.length === 0 && Array.isArray(result.externalFilePaths) && result.externalFilePaths.length > 0) {
-      for (const filePath of result.externalFilePaths.slice(0, MAX_EXTERNAL_PASTE_FILES)) {
-        if (typeof filePath !== "string" || !filePath) continue;
+    const importedAssets = [];
+    const externalFileSkips = [];
+    let externalFileImportStatus = null;
+    let externalFileImportRequestedCount = 0;
+    let externalFileSkipCount = 0;
+    let embeddedBytesTotal = 0;
+    const recordSkip = (skip) => {
+      externalFileSkipCount += 1;
+      if (externalFileSkips.length < MAX_EXTERNAL_PASTE_FILES) externalFileSkips.push(skip);
+    };
+    if (!input.checkAssetsOnly && assets.length === 0 && Array.isArray(result.externalFilePaths) && result.externalFilePaths.length > 0) {
+      const asLibraryAsset = typeof input.pasteExternalAsLibraryAsset === "boolean" ? input.pasteExternalAsLibraryAsset : await serpent.storage.get("setting.paste-external-as-library-asset", { scope: "library" }).then((value) => value === true).catch(() => false);
+      const filePaths = result.externalFilePaths;
+      const librarySourcePaths = [];
+      for (let index = 0; index < filePaths.length; index += 1) {
+        const filePath = filePaths[index];
+        if (index >= MAX_EXTERNAL_PASTE_FILES) {
+          recordSkip({
+            fileName: typeof filePath === "string" && filePath ? import_node_path.default.basename(filePath) : `\u7B2C ${index + 1} \u4E2A\u6587\u4EF6`,
+            reason: "paste-limit"
+          });
+          continue;
+        }
+        if (typeof filePath !== "string" || !filePath) {
+          recordSkip({ fileName: `\u7B2C ${index + 1} \u4E2A\u6587\u4EF6`, reason: "unreadable-file" });
+          continue;
+        }
+        const fileName = import_node_path.default.basename(filePath);
         const ext = import_node_path.default.extname(filePath).toLowerCase();
         const mimeType = EXTERNAL_MEDIA_MIME_BY_EXT[ext];
-        if (!mimeType) continue;
+        if (!mimeType) {
+          recordSkip({ fileName, reason: "unsupported-format" });
+          continue;
+        }
         try {
           const info = await (0, import_promises.stat)(filePath);
-          if (!info.isFile() || info.size <= 0 || info.size > MAX_EXTERNAL_PASTE_FILE_BYTES) continue;
+          if (!info.isFile()) {
+            recordSkip({ fileName, reason: "not-a-file" });
+            continue;
+          }
+          if (info.size <= 0) {
+            recordSkip({ fileName, reason: "empty-file", byteSize: info.size });
+            continue;
+          }
+          if (asLibraryAsset) {
+            librarySourcePaths.push(filePath);
+            continue;
+          }
+          const limit = embeddedPasteLimitForMime(mimeType);
+          if (limit && info.size > limit.maxBytes) {
+            recordSkip({
+              fileName,
+              reason: limit.reason,
+              byteSize: info.size,
+              limitBytes: limit.maxBytes
+            });
+            continue;
+          }
+          if (embeddedBytesTotal + info.size > MAX_EMBEDDED_PASTE_BYTES) {
+            recordSkip({
+              fileName,
+              reason: "embedded-paste-budget-exceeded",
+              byteSize: info.size,
+              limitBytes: MAX_EMBEDDED_PASTE_BYTES - embeddedBytesTotal
+            });
+            continue;
+          }
           const bytes = await (0, import_promises.readFile)(filePath);
+          if (limit && bytes.length > limit.maxBytes) {
+            recordSkip({
+              fileName,
+              reason: limit.reason,
+              byteSize: bytes.length,
+              limitBytes: limit.maxBytes
+            });
+            continue;
+          }
+          if (bytes.length === 0) {
+            recordSkip({ fileName, reason: "empty-file", byteSize: 0 });
+            continue;
+          }
+          if (embeddedBytesTotal + bytes.length > MAX_EMBEDDED_PASTE_BYTES) {
+            recordSkip({
+              fileName,
+              reason: "embedded-paste-budget-exceeded",
+              byteSize: bytes.length,
+              limitBytes: MAX_EMBEDDED_PASTE_BYTES - embeddedBytesTotal
+            });
+            continue;
+          }
+          embeddedBytesTotal += bytes.length;
           externalFiles.push({
-            fileName: import_node_path.default.basename(filePath),
+            fileName,
             mimeType,
             base64: bytes.toString("base64"),
             byteSize: bytes.length
           });
         } catch {
+          recordSkip({ fileName, reason: "unreadable-file" });
+        }
+      }
+      if (asLibraryAsset && librarySourcePaths.length > 0) {
+        externalFileImportRequestedCount = librarySourcePaths.length;
+        const importResult = await serpent.files.import({
+          sourceKind: "files",
+          sourcePaths: librarySourcePaths,
+          ...input.targetFolderId ? { targetFolderId: input.targetFolderId } : {}
+        });
+        externalFileImportStatus = importResult.status;
+        for (const rawAsset of importResult.completion?.assets ?? []) {
+          const imported = normalizeAssetSummary(rawAsset);
+          if (imported && !imported.deletedAt && imported.availability === "available") {
+            importedAssets.push(imported);
+          }
         }
       }
     }
     return {
       libraryId: result.libraryId,
       assets,
-      externalFiles
+      externalFiles,
+      importedAssets,
+      externalFileImportStatus,
+      externalFileImportRequestedCount,
+      externalFileSkips,
+      externalFileSkipCount
     };
   });
   serpent.commands.register("board.embed-to-library", async (ctx) => {
@@ -995,16 +1113,16 @@ async function setup(context) {
     });
   });
   serpent.commands.register("board.get-settings", async () => {
-    const [showGrid, snapToGuides, autoSaveIntervalMs, pasteExternalAsLibraryAsset] = await Promise.all([
+    const [showGrid, snapToGuides, autoSaveOnEdit, pasteExternalAsLibraryAsset] = await Promise.all([
       serpent.storage.get("setting.show-grid", { scope: "library" }).catch(() => null),
       serpent.storage.get("setting.snap-to-guides", { scope: "library" }).catch(() => null),
-      serpent.storage.get("setting.auto-save-interval-ms", { scope: "library" }).catch(() => null),
+      serpent.storage.get("setting.auto-save-on-edit", { scope: "library" }).catch(() => null),
       serpent.storage.get("setting.paste-external-as-library-asset", { scope: "library" }).catch(() => null)
     ]);
     return {
       showGrid: typeof showGrid === "boolean" ? showGrid : true,
       snapToGuides: typeof snapToGuides === "boolean" ? snapToGuides : true,
-      autoSaveIntervalMs: typeof autoSaveIntervalMs === "number" && Number.isFinite(autoSaveIntervalMs) ? Math.max(0, autoSaveIntervalMs) : typeof autoSaveIntervalMs === "string" && Number.isFinite(Number(autoSaveIntervalMs)) ? Math.max(0, Number(autoSaveIntervalMs)) : 0,
+      autoSaveOnEdit: typeof autoSaveOnEdit === "boolean" ? autoSaveOnEdit : false,
       pasteExternalAsLibraryAsset: typeof pasteExternalAsLibraryAsset === "boolean" ? pasteExternalAsLibraryAsset : false
     };
   });

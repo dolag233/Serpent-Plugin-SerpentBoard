@@ -311,6 +311,73 @@ export function alignItems(
   });
 }
 
+export type UniformScaleMode = 'width' | 'height' | 'area';
+
+function median(values: readonly number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0
+    ? (sorted[middle - 1]! + sorted[middle]!) / 2
+    : sorted[middle]!;
+}
+
+/**
+ * Rescales unlocked image/video nodes to a common visual dimension while
+ * preserving each node's current aspect ratio and center point. The median
+ * target avoids one unusually large or small selection dominating the result.
+ */
+export function scaleMediaItemsUniform(
+  items: readonly BoardItem[],
+  selectedIds: ReadonlySet<string>,
+  mode: UniformScaleMode,
+): BoardItem[] {
+  const targets = items.filter((item): item is Extract<BoardItem, { kind: 'image' | 'video' }> =>
+    selectedIds.has(item.id)
+    && !item.locked
+    && !item.hidden
+    && (item.kind === 'image' || item.kind === 'video')
+    && Number.isFinite(item.w)
+    && Number.isFinite(item.h)
+    && item.w > 0
+    && item.h > 0,
+  );
+  if (targets.length < 2) return [...items];
+
+  const measures = targets.map((item) => {
+    if (mode === 'width') return item.w;
+    if (mode === 'height') return item.h;
+    return item.w * item.h;
+  });
+  const reference = median(measures);
+  const scaled = new Map<string, { x: number; y: number; w: number; h: number }>();
+
+  for (const item of targets) {
+    const factor = mode === 'width'
+      ? reference / item.w
+      : mode === 'height'
+        ? reference / item.h
+        : Math.sqrt(reference / (item.w * item.h));
+    const w = item.w * factor;
+    const h = item.h * factor;
+    const centerX = item.x + item.w / 2;
+    const centerY = item.y + item.h / 2;
+    scaled.set(item.id, { x: centerX - w / 2, y: centerY - h / 2, w, h });
+  }
+
+  return items.map((item) => {
+    const dimensions = scaled.get(item.id);
+    if (!dimensions) return item;
+    if (
+      (item.kind === 'image' || item.kind === 'video')
+      && dimensions.x === item.x
+      && dimensions.y === item.y
+      && dimensions.w === item.w
+      && dimensions.h === item.h
+    ) return item;
+    return { ...item, ...dimensions };
+  });
+}
+
 export function distributeItems(
   items: readonly BoardItem[],
   selectedIds: ReadonlySet<string>,

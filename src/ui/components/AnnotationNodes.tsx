@@ -2,7 +2,11 @@ import { useEffect, useLayoutEffect, useRef, type MouseEvent as ReactMouseEvent 
 
 import type { Locale } from '../i18n';
 import { translate } from '../i18n';
+import { shouldPrioritizeItemDragFromHandle } from '../canvas/hit-testing';
+import { getFrameDisplayHeight, getFrameMemberCount } from '../canvas/frame-collapse';
+import { FrameCollapseButton } from './FrameCollapseButton';
 import type {
+  BoardItem,
   FrameBoardItem,
   PinBoardItem,
   StickyBoardItem,
@@ -19,6 +23,7 @@ type AnnotationItem =
 
 interface AnnotationNodesProps {
   items: readonly AnnotationItem[];
+  allItems?: readonly BoardItem[];
   selectedIds: ReadonlySet<string>;
   editingId: string | null;
   onChangeEditingId: (id: string | null) => void;
@@ -27,6 +32,8 @@ interface AnnotationNodesProps {
   onUpdateItem: (id: string, patch: Partial<AnnotationItem>, commit?: boolean) => void;
   onStartResize: (e: ReactMouseEvent, item: AnnotationItem, handle: string) => void;
   onCopyColor: (hex: string) => void;
+  collapsedFrameIds?: ReadonlySet<string>;
+  onToggleFrameCollapse?: (frameId: string) => void;
 }
 
 export function resolveFontFamilyCss(family?: TextBoardItem['fontFamily']): string {
@@ -213,6 +220,7 @@ function AutoCommitInput({
 
 export function AnnotationNodes({
   items,
+  allItems = items,
   selectedIds,
   editingId,
   onChangeEditingId,
@@ -221,6 +229,8 @@ export function AnnotationNodes({
   onUpdateItem,
   onStartResize,
   onCopyColor,
+  collapsedFrameIds = new Set(),
+  onToggleFrameCollapse,
 }: AnnotationNodesProps) {
   return (
     <>
@@ -230,6 +240,7 @@ export function AnnotationNodes({
         const isEditing = editingId === item.id;
 
         if (item.kind === 'frame') {
+          const collapsed = collapsedFrameIds.has(item.id);
           const isDefaultTint = !item.backgroundColor || item.backgroundColor === 'rgba(59, 130, 246, 0.06)';
           const titlePos = item.titlePosition ?? 'top-left';
           const isBottom = titlePos.startsWith('bottom-');
@@ -241,7 +252,7 @@ export function AnnotationNodes({
           const alignSelf = horiz === 'center' ? 'center' : horiz === 'right' ? 'flex-end' : 'flex-start';
           return (
             <div
-              className={`sb-node sb-frame-node${selected ? ' is-selected' : ''}${item.locked ? ' is-locked' : ''}`}
+              className={`sb-node sb-frame-node${selected ? ' is-selected' : ''}${item.locked ? ' is-locked' : ''}${collapsed ? ' is-collapsed' : ''}`}
               data-node-id={item.id}
               key={item.id}
               onMouseDown={(e) => onPointerDownNode(e, item)}
@@ -249,7 +260,8 @@ export function AnnotationNodes({
                 left: item.x,
                 top: item.y,
                 width: item.w,
-                height: item.h,
+                height: getFrameDisplayHeight(item, collapsed),
+                overflow: collapsed ? 'hidden' : undefined,
                 zIndex: item.zIndex,
                 opacity: item.opacity ?? 1,
                 justifyContent: isBottom ? 'flex-end' : 'flex-start',
@@ -275,22 +287,32 @@ export function AnnotationNodes({
                   textAlign: horiz,
                 }}
               >
-                {isEditing ? (
-                  <AutoCommitInput
-                    className="sb-inline-input"
-                    defaultValue={item.title}
-                    onCancel={() => onChangeEditingId(null)}
-                    onCommit={(val) => {
-                      onUpdateItem(item.id, { title: val.trim() || item.title }, true);
-                      onChangeEditingId(null);
-                    }}
-                    onMouseDown={(e) => e.stopPropagation()}
-                  />
-                ) : (
-                  <span>{item.title}</span>
-                )}
+                <span className="sb-frame-title">
+                  {isEditing ? (
+                    <AutoCommitInput
+                      className="sb-inline-input"
+                      defaultValue={item.title}
+                      onCancel={() => onChangeEditingId(null)}
+                      onCommit={(val) => {
+                        onUpdateItem(item.id, { title: val.trim() || item.title }, true);
+                        onChangeEditingId(null);
+                      }}
+                      onMouseDown={(e) => e.stopPropagation()}
+                    />
+                  ) : item.title}
+                </span>
+                <FrameCollapseButton
+                  collapsed={collapsed}
+                  labels={{
+                    collapse: translate(locale, 'collapseFrame'),
+                    expand: translate(locale, 'expandFrame'),
+                    memberCount: (count) => translate(locale, 'frameMemberCount', { count }),
+                  }}
+                  memberCount={getFrameMemberCount(allItems, item.id)}
+                  onToggle={() => onToggleFrameCollapse?.(item.id)}
+                />
               </div>
-              {selected && !item.locked && (
+              {selected && !item.locked && !collapsed && (
                 <>
                   {(['nw', 'ne', 'sw', 'se'] as const).map((handle) => (
                     <div
@@ -298,6 +320,7 @@ export function AnnotationNodes({
                       key={handle}
                       onMouseDown={(e) => {
                         if (e.button !== 0) return;
+                        if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);
@@ -367,6 +390,7 @@ export function AnnotationNodes({
                       key={handle}
                       onMouseDown={(e) => {
                         if (e.button !== 0) return;
+                        if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);
@@ -455,6 +479,7 @@ export function AnnotationNodes({
                       key={handle}
                       onMouseDown={(e) => {
                         if (e.button !== 0) return;
+                        if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);
@@ -507,6 +532,7 @@ export function AnnotationNodes({
                       key={handle}
                       onMouseDown={(e) => {
                         if (e.button !== 0) return;
+                        if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                         e.preventDefault();
                         e.stopPropagation();
                         onStartResize(e, item, handle);

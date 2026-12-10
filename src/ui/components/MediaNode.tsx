@@ -10,6 +10,7 @@ import {
 import { hostBridge } from '../bridge';
 import type { Locale } from '../i18n';
 import { translate } from '../i18n';
+import { shouldPrioritizeItemDragFromHandle } from '../canvas/hit-testing';
 import type { AssetSummary, ImageBoardItem, VideoBoardItem } from '../types';
 import { SbIcon } from './Icons';
 
@@ -37,6 +38,9 @@ interface MediaNodeProps {
   onStartResize: (e: ReactMouseEvent, item: ImageBoardItem | VideoBoardItem, handle: string) => void;
   registerImageEl: (id: string, el: HTMLImageElement | null) => void;
   registerVideoEl: (id: string, el: HTMLVideoElement | null) => void;
+  forcePaused?: boolean;
+  resumeAfterGlobalPause?: boolean;
+  onGlobalResumeConsumed?: (id: string) => void;
 }
 
 export const MediaNode = memo(function MediaNode({
@@ -53,9 +57,13 @@ export const MediaNode = memo(function MediaNode({
   onStartResize,
   registerImageEl,
   registerVideoEl,
+  forcePaused = false,
+  resumeAfterGlobalPause = false,
+  onGlobalResumeConsumed,
 }: MediaNodeProps) {
   const imgRef = useRef<HTMLImageElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const resumedAfterGlobalPauseRef = useRef(false);
   const [hovered, setHovered] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [displayedSrc, setDisplayedSrc] = useState<string>('');
@@ -77,6 +85,7 @@ export const MediaNode = memo(function MediaNode({
     setDisplayedSrc('');
     setStaticGifSrc('');
     setFallbackMode(false);
+    resumedAfterGlobalPauseRef.current = false;
   }, [assetKey]);
 
   // Preload image LOD changes off-screen so thumbnail <-> preview swaps never flash blank/black.
@@ -142,7 +151,7 @@ export const MediaNode = memo(function MediaNode({
             .endsWith('.gif'),
         )
   );
-  const gifAutoPlay = item.kind === 'image' ? item.autoPlay !== false : false;
+  const gifAutoPlay = item.kind === 'image' ? item.autoPlay !== false && !forcePaused : false;
 
   // Capture static frame 0 for embedded GIFs when auto-play is turned off.
   useEffect(() => {
@@ -183,7 +192,7 @@ export const MediaNode = memo(function MediaNode({
   }, [item.source, linkedAsset?.displayName]);
 
   const videoPosterTime = item.kind === 'video' ? item.posterTime : 0;
-  const videoAutoPlay = item.kind === 'video' ? item.autoPlay === true : false;
+  const videoAutoPlay = item.kind === 'video' ? item.autoPlay === true && !forcePaused : false;
   const videoPlaybackRate = item.kind === 'video' ? item.playbackRate : 1;
   useEffect(() => {
     if (item.kind !== 'video') return;
@@ -207,19 +216,34 @@ export const MediaNode = memo(function MediaNode({
     if (item.kind !== 'video') return;
     const video = videoRef.current;
     if (!video) return;
-    if (videoAutoPlay) {
+    if (forcePaused) {
+      resumedAfterGlobalPauseRef.current = false;
+      if (!video.paused) video.pause();
+    } else if (resumeAfterGlobalPause && !resumedAfterGlobalPauseRef.current) {
+      if (video.paused && video.readyState >= 1) {
+        video.playbackRate = videoPlaybackRate || 1;
+        void video.play().then(() => {
+          if (video.paused || forcePaused) return;
+          resumedAfterGlobalPauseRef.current = true;
+          onGlobalResumeConsumed?.(item.id);
+        }).catch(() => setPlaying(false));
+      } else if (!video.paused) {
+        resumedAfterGlobalPauseRef.current = true;
+        onGlobalResumeConsumed?.(item.id);
+      }
+    } else if (videoAutoPlay) {
       if (video.paused && video.readyState >= 1) {
         video.playbackRate = videoPlaybackRate || 1;
         void video.play().catch(() => setPlaying(false));
       }
-    } else if (!video.paused) {
+    } else if (!video.paused && !resumedAfterGlobalPauseRef.current) {
       video.pause();
     }
-  }, [item.kind, videoPlaybackRate, videoAutoPlay]);
+  }, [forcePaused, item.id, item.kind, onGlobalResumeConsumed, resumeAfterGlobalPause, videoPlaybackRate, videoAutoPlay]);
 
   const toggleVideoPlay = () => {
     const v = videoRef.current;
-    if (!v || item.kind !== 'video') return;
+    if (!v || item.kind !== 'video' || forcePaused) return;
     if (v.paused) {
       v.playbackRate = item.playbackRate || 1;
       void v.play().catch(() => {
@@ -319,7 +343,7 @@ export const MediaNode = memo(function MediaNode({
                     durationMs: Number.isFinite(v.duration) ? Math.round(v.duration * 1000) : undefined,
                   }, false);
                 }
-                if (item.kind === 'video' && item.autoPlay === true && v.paused) {
+                if (item.kind === 'video' && !forcePaused && (item.autoPlay === true || resumeAfterGlobalPause) && v.paused) {
                   void v.play().catch(() => setPlaying(false));
                 }
               }}
@@ -445,6 +469,7 @@ export const MediaNode = memo(function MediaNode({
               key={handle}
               onMouseDown={(e) => {
                 if (e.button !== 0) return;
+                if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onStartResize(e, item, handle);

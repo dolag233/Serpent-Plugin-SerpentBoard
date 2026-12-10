@@ -5,6 +5,7 @@ import { App } from './App';
 import { hostBridge } from './bridge';
 import { resolveLocale, translate } from './i18n';
 import './styles.css';
+import './interaction.css';
 
 interface ErrorBoundaryState {
   hasError: boolean;

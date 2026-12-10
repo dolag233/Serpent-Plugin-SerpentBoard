@@ -1,0 +1,52 @@
+/* Creation tools keep their crosshair/text cursor on empty canvas. Existing
+   same-kind items advertise their alternate drag behavior on hover. */
+.sb-stage.is-tool-text .sb-text-node:not(.is-locked):not(.is-editing):hover,
+.sb-stage.is-tool-text .sb-text-node:not(.is-locked):not(.is-editing):hover .sb-text-content,
+.sb-stage.is-tool-sticky .sb-sticky-node:not(.is-locked):hover,
+.sb-stage.is-tool-frame .sb-frame-node:not(.is-locked):hover,
+.sb-stage.is-tool-line .sb-vector-line:hover,
+.sb-stage.is-tool-rect .sb-vector-rect:hover,
+.sb-stage.is-tool-ellipse .sb-vector-ellipse:hover {
+  cursor: grab;
+}
+
+.sb-stage.is-tool-text .sb-text-node:not(.is-locked):not(.is-editing):active,
+.sb-stage.is-tool-sticky .sb-sticky-node:not(.is-locked):active,
+.sb-stage.is-tool-frame .sb-frame-node:not(.is-locked):active,
+.sb-stage.is-tool-line .sb-vector-line:active,
+.sb-stage.is-tool-rect .sb-vector-rect:active,
+.sb-stage.is-tool-ellipse .sb-vector-ellipse:active {
+  cursor: grabbing;
+}
+
+/* Resize handles stay visually 8px while their inverse-zoomed pseudo target
+   is 24px in screen space. */
+.sb-resize-handle {
+  isolation: isolate;
+}
+
+.sb-resize-handle::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 50%;
+  pointer-events: auto;
+}
+
+.sb-minimap-resize-nw {
+  width: 24px;
+  height: 24px;
+}
+
+.sb-corner-collapse-btn {
+  position: absolute;
+}
+
+.sb-corner-collapse-btn::before {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+}

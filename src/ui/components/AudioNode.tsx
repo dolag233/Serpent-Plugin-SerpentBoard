@@ -9,6 +9,7 @@ import {
 
 import type { Locale } from '../i18n';
 import { translate } from '../i18n';
+import { shouldPrioritizeItemDragFromHandle } from '../canvas/hit-testing';
 import type { AssetSummary, AudioBoardItem } from '../types';
 import { SbIcon } from './Icons';
 
@@ -346,6 +347,7 @@ export const AudioNode = memo(function AudioNode({
               key={handle}
               onMouseDown={(e) => {
                 if (e.button !== 0) return;
+                if (shouldPrioritizeItemDragFromHandle(e.currentTarget, e.clientX, e.clientY)) return;
                 e.preventDefault();
                 e.stopPropagation();
                 onStartResize(e, item, handle);

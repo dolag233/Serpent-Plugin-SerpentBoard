@@ -145,8 +145,8 @@ export function BoardSidebarHub({
           <button
             aria-label={translate(locale, 'collapseLabel')}
             className="sb-icon-btn sb-icon-btn--sm sb-icon-btn--ghost"
+            data-hover-tip={translate(locale, 'collapseLabel')}
             onClick={onClose}
-            title={translate(locale, 'collapseLabel')}
             type="button"
           >
             <SbIcon name="panel-left-close" size={14} />

@@ -24,6 +24,11 @@ export interface TextStyleValues {
   strokeWidth: number;
 }
 
+export interface TextBackgroundValues {
+  showBackground: boolean;
+  backgroundColor: string;
+}
+
 interface PropertyBarProps {
   activeTool?: ToolId;
   selectedItems: readonly BoardItem[];
@@ -33,6 +38,7 @@ interface PropertyBarProps {
   eraserSize: number;
   fontSize: number;
   textStyle: TextStyleValues;
+  textBackground?: TextBackgroundValues;
   lineStartHead: LineEndStyle;
   lineEndHead: LineEndStyle;
   lineDashStyle: LineDashStyle;
@@ -46,6 +52,7 @@ interface PropertyBarProps {
   onChangeEraserSize: (size: number) => void;
   onChangeFontSize: (size: number) => void;
   onChangeTextStyle: (patch: Partial<TextStyleValues>) => void;
+  onChangeTextBackground?: (patch: Partial<TextBackgroundValues>) => void;
   onUpdateSelected: (patch: Record<string, unknown>, commit?: boolean) => void;
   onAlign: (mode: AlignMode) => void;
   onAutoArrange: (style: 'grid' | 'masonry') => void;
@@ -150,6 +157,7 @@ export function PropertyBar({
   eraserSize,
   fontSize,
   textStyle,
+  textBackground,
   lineStartHead,
   lineEndHead,
   lineDashStyle,
@@ -163,6 +171,7 @@ export function PropertyBar({
   onChangeEraserSize,
   onChangeFontSize,
   onChangeTextStyle,
+  onChangeTextBackground,
   onUpdateSelected,
   onAlign,
   onAutoArrange,
@@ -206,6 +215,11 @@ export function PropertyBar({
   const stickySelection = selectedItems.length > 0 && selectedItems.every((it) => it.kind === 'sticky') ? first : null;
   const singleSticky = selectedItems.length === 1 && first?.kind === 'sticky' ? first : null;
   const singleText = selectedItems.length === 1 && first?.kind === 'text' ? first : null;
+  const selectedTextItems = selectedItems.filter((it): it is TextBoardItem => it.kind === 'text');
+  const editableSelectedTextItems = selectedTextItems.filter((item) => !item.locked);
+  const displayedBackgroundItems = editableSelectedTextItems.length > 0
+    ? editableSelectedTextItems
+    : selectedTextItems;
   const isTextContext = (selectedItems.length === 0 && activeTool === 'text')
     || (selectedItems.length > 0 && selectedItems.every((it) => it.kind === 'text'));
   const activeTextStyle: TextStyleValues = singleText
@@ -229,6 +243,25 @@ export function PropertyBar({
           strokeWidth: first.strokeWidth ?? 0,
         }
       : textStyle;
+  const activeTextBackground: TextBackgroundValues = displayedBackgroundItems[0]
+    ? {
+        showBackground: displayedBackgroundItems[0].showBackground,
+        backgroundColor: displayedBackgroundItems[0].backgroundColor ?? '#ffffff',
+      }
+    : (textBackground ?? { showBackground: false, backgroundColor: '#ffffff' });
+  const hasAnySelectedTextBackground = displayedBackgroundItems.length > 0
+    ? displayedBackgroundItems.some((item) => item.showBackground)
+    : activeTextBackground.showBackground;
+  const textBackgroundDisabled = selectedTextItems.length > 0
+    ? selectedTextItems.every((item) => item.locked)
+    : !onChangeTextBackground;
+  const changeTextBackground = (patch: Partial<TextBackgroundValues>) => {
+    if (selectedTextItems.length > 0) {
+      onUpdateSelected(patch, true);
+    } else {
+      onChangeTextBackground?.(patch);
+    }
+  };
   const activeFontSize = first && (first.kind === 'sticky' || first.kind === 'text')
     ? first.fontSize
     : fontSize;
@@ -338,7 +371,7 @@ export function PropertyBar({
           aria-haspopup="listbox"
           aria-label={triggerTitle}
           className={`sb-prop-dropdown-trigger${isOpen ? ' is-open' : ''}`}
-          data-tip={isOpen ? undefined : triggerTitle}
+          data-tip={isOpen ? '' : triggerTitle}
           onClick={() => setOpenMenu((cur) => (cur === menuKey ? null : menuKey))}
           title={triggerTitle}
           type="button"
@@ -444,7 +477,7 @@ export function PropertyBar({
                 aria-haspopup="listbox"
                 aria-label={dashTriggerTitle}
                 className={`sb-prop-dropdown-trigger${isOpen ? ' is-open' : ''}`}
-                data-tip={isOpen ? undefined : dashTriggerTitle}
+                data-tip={isOpen ? '' : dashTriggerTitle}
                 onClick={() => setOpenMenu((cur) => (cur === 'dash-style' ? null : 'dash-style'))}
                 title={dashTriggerTitle}
                 type="button"
@@ -945,7 +978,7 @@ export function PropertyBar({
             )}
           </div>
 
-          {singleText && (
+          {isTextContext && (
             <>
               <span className="sb-prop-sep" />
               <div className="sb-prop-group">
@@ -958,30 +991,30 @@ export function PropertyBar({
                   <SbIcon name="bg-color" size={14} />
                 </span>
                 <label
-                  className={`sb-color-dot sb-custom-color-dot${singleText.showBackground ? ' is-active' : ''}`}
+                  className={`sb-color-dot sb-custom-color-dot${hasAnySelectedTextBackground ? ' is-active' : ''}`}
                   data-tip={translate(locale, 'showBg')}
-                  style={singleText.showBackground ? { background: singleText.backgroundColor || '#ffffff' } : undefined}
+                  style={hasAnySelectedTextBackground ? { background: activeTextBackground.backgroundColor } : undefined}
                   title={translate(locale, 'showBg')}
                 >
-                  {!singleText.showBackground && <span aria-hidden="true">+</span>}
+                  {!hasAnySelectedTextBackground && <span aria-hidden="true">+</span>}
                   <input
                     aria-label={translate(locale, 'showBg')}
                     className="sb-color-native-input"
+                    disabled={textBackgroundDisabled}
                     onChange={(e) =>
-                      onUpdateSelected({ showBackground: true, backgroundColor: e.target.value }, true)
+                      changeTextBackground({ showBackground: true, backgroundColor: e.target.value })
                     }
                     type="color"
-                    value={singleText.backgroundColor || '#ffffff'}
+                    value={activeTextBackground.backgroundColor}
                   />
                 </label>
-                {singleText.showBackground && (
+                {hasAnySelectedTextBackground && (
                   <button
                     aria-label={translate(locale, 'clearBg')}
                     className="sb-icon-btn sb-icon-btn--sm"
                     data-tip={translate(locale, 'clearBg')}
-                    onClick={() =>
-                      onUpdateSelected({ showBackground: false, backgroundColor: undefined }, true)
-                    }
+                    disabled={textBackgroundDisabled}
+                    onClick={() => changeTextBackground({ showBackground: false })}
                     title={translate(locale, 'clearBg')}
                     type="button"
                   >

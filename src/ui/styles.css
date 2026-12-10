@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --sb-canvas: var(--island-canvas, var(--ui-surface-canvas, #181a1f));
   --sb-pane: var(--island-side, var(--ui-surface-pane, #202329));
   --sb-raised: var(--ui-surface-raised, #282c34);
@@ -20,6 +21,7 @@
 }
 
 :root[data-theme="light"] {
+  color-scheme: light;
   --sb-canvas: var(--island-canvas, var(--ui-surface-canvas, #f4f5f7));
   --sb-pane: var(--island-side, var(--ui-surface-pane, #ffffff));
   --sb-raised: var(--ui-surface-raised, #ffffff);
@@ -62,6 +64,18 @@ body,
   flex-direction: column;
   width: 100%;
   height: 100%;
+}
+
+select option,
+select optgroup {
+  background-color: var(--sb-pane);
+  color: var(--sb-text);
+}
+
+.sb-stage[data-alt-duplicate="true"] .sb-node:not(.is-locked):hover,
+.sb-stage[data-alt-duplicate="true"] .sb-node:not(.is-locked):hover *,
+.sb-stage[data-alt-duplicate="true"] [data-node-id]:not(.is-locked):hover {
+  cursor: var(--sb-dup-cursor, copy) !important;
 }
 
 .sb-topbar {
@@ -1126,32 +1140,6 @@ body,
   color: var(--sb-primary-fg);
 }
 
-.sb-tool-tip {
-  position: absolute;
-  left: calc(100% + 10px);
-  top: 50%;
-  transform: translateY(-50%) translateX(-4px);
-  padding: 4px 8px;
-  border-radius: 7px;
-  background: var(--sb-overlay);
-  border: 1px solid var(--sb-hairline);
-  color: var(--sb-text);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  box-shadow: var(--sb-shadow);
-  transition: opacity 0.12s ease, transform 0.12s ease;
-  z-index: 6100;
-}
-
-.sb-tool-btn:hover .sb-tool-tip,
-.sb-tool-btn:focus-visible .sb-tool-tip {
-  opacity: 1;
-  transform: translateY(-50%) translateX(0);
-}
-
 .sb-propbar {
   position: absolute;
   bottom: 16px;
@@ -2036,8 +2024,8 @@ body,
 }
 
 .sb-toast {
-  position: absolute;
-  bottom: 68px;
+  position: fixed;
+  top: 52px;
   left: 50%;
   transform: translateX(-50%);
   padding: 7px 14px;
@@ -2117,39 +2105,6 @@ body,
   color: var(--sb-error);
   font-size: 12px;
   line-height: 1.4;
-}
-
-.sb-propbar [data-tip],
-.sb-topbar [data-tip] {
-  position: relative;
-}
-
-.sb-propbar [data-tip]::after {
-  content: attr(data-tip);
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 8px);
-  transform: translateX(-50%) translateY(3px);
-  padding: 4px 8px;
-  border-radius: 7px;
-  background: var(--sb-overlay);
-  border: 1px solid var(--sb-hairline);
-  color: var(--sb-text);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  pointer-events: none;
-  opacity: 0;
-  box-shadow: var(--sb-shadow);
-  transition: opacity 0.12s ease, transform 0.12s ease;
-  z-index: 6200;
-}
-
-.sb-propbar [data-tip]:hover::after,
-.sb-propbar [data-tip]:focus-visible::after {
-  opacity: 1;
-  transform: translateX(-50%) translateY(0);
-  transition-delay: 0.26s;
 }
 
 .sb-prop-dropdown {

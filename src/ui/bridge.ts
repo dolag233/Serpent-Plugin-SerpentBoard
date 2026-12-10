@@ -188,6 +188,36 @@ class SerpentBoardHostBridge {
     );
   }
 
+  openPluginSettings(): void {
+    window.parent.postMessage(
+      {
+        type: 'plugin-ui.open-plugin-settings',
+        pluginId: this.identity.pluginId,
+      },
+      '*',
+    );
+  }
+
+  copyImageToClipboard(dataUrl: string): void {
+    window.parent.postMessage(
+      {
+        type: 'plugin-ui.copy-image-clipboard',
+        dataUrl,
+      },
+      '*',
+    );
+  }
+
+  writeTextToClipboard(text: string): void {
+    window.parent.postMessage(
+      {
+        type: 'plugin-ui.write-text-clipboard',
+        text,
+      },
+      '*',
+    );
+  }
+
   invokeCommand<T = unknown>(commandId: string, input?: unknown, timeoutMs = 35_000): Promise<T> {
     const requestId = crypto.randomUUID();
     return new Promise<T>((resolve, reject) => {

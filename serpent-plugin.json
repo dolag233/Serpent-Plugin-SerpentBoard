@@ -125,40 +125,14 @@
         "default": true
       },
       {
-        "id": "auto-save-interval-ms",
-        "title": "Auto-save interval",
+        "id": "auto-save-on-edit",
+        "title": "Auto-save after edits",
         "titleLocales": {
-          "zh-CN": "自动保存间隔",
-          "en": "Auto-save interval"
+          "zh-CN": "修改后自动保存",
+          "en": "Auto-save after edits"
         },
-        "type": "select",
-        "default": "0",
-        "options": [
-          {
-            "value": "0",
-            "label": "Off",
-            "labelLocales": {
-              "zh-CN": "关闭",
-              "en": "Off"
-            }
-          },
-          {
-            "value": "2000",
-            "label": "2 seconds",
-            "labelLocales": {
-              "zh-CN": "2 秒",
-              "en": "2 seconds"
-            }
-          },
-          {
-            "value": "5000",
-            "label": "5 seconds",
-            "labelLocales": {
-              "zh-CN": "5 秒",
-              "en": "5 seconds"
-            }
-          }
-        ]
+        "type": "boolean",
+        "default": false
       },
       {
         "id": "paste-external-as-library-asset",
