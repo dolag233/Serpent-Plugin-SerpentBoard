@@ -1,4 +1,4 @@
-import { useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { memo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 
 import { getCombinedBounds, getItemBounds } from '../canvas/viewport';
 import type { BoardItem, BoardViewport } from '../types';
@@ -14,7 +14,7 @@ interface MinimapProps {
   collapseTitle?: string;
 }
 
-export function Minimap({
+export const Minimap = memo(function Minimap({
   items,
   viewport,
   canvasWidth,
@@ -155,4 +155,4 @@ export function Minimap({
       </svg>
     </div>
   );
-}
+});

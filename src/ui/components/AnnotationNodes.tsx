@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type MouseEvent as ReactMouseEvent } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, type MouseEvent as ReactMouseEvent } from 'react';
 
 import type { Locale } from '../i18n';
 import { translate } from '../i18n';
@@ -218,7 +218,7 @@ function AutoCommitInput({
   );
 }
 
-export function AnnotationNodes({
+export const AnnotationNodes = memo(function AnnotationNodes({
   items,
   allItems = items,
   selectedIds,
@@ -597,4 +597,4 @@ export function AnnotationNodes({
       })}
     </>
   );
-}
+});

@@ -65,6 +65,7 @@ import {
   type BoardWheelSessionState,
   type WorldBounds,
 } from './canvas/viewport';
+import { BoardViewportBus } from './canvas/large-image-cache';
 import { AnnotationNodes } from './components/AnnotationNodes';
 import { AssetMetaBar } from './components/AssetMetaBar';
 import { AudioNode } from './components/AudioNode';
@@ -280,6 +281,17 @@ function importSkipReasonLabel(locale: Locale, reason: string): string {
   }
 }
 
+function computeScaledGridSize(zoom: number): number {
+  let gridWorldStep = 24;
+  while (gridWorldStep * zoom < 14 && gridWorldStep < 1536) {
+    gridWorldStep *= 2;
+  }
+  while (gridWorldStep * zoom > 56 && gridWorldStep > 0.1875) {
+    gridWorldStep /= 2;
+  }
+  return gridWorldStep * zoom;
+}
+
 export function App() {
   const [mountInfo, setMountInfo] = useState<ViewMountInfo | null>(null);
   const [locale, setLocale] = useState<Locale>(() => resolveLocale());
@@ -388,7 +400,19 @@ export function App() {
   const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const worldRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ width: 960, height: 640 });
+  const stageSizeRef = useRef(stageSize);
+  stageSizeRef.current = stageSize;
+  const stageRectCacheRef = useRef<{ left: number; top: number; at: number } | null>(null);
+  const viewportBusRef = useRef<BoardViewportBus | null>(null);
+  if (!viewportBusRef.current) {
+    viewportBusRef.current = new BoardViewportBus();
+  }
+  const viewportRafRef = useRef<number | null>(null);
+  const dragHistoryRafRef = useRef<number | null>(null);
+  const pendingDragItemsRef = useRef<BoardItem[] | null>(null);
+  const upgradedPreviewAssetsRef = useRef<Set<string>>(new Set());
   const imageElsRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const videoElsRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const embeddedBlobsRef = useRef(embeddedBlobs);
@@ -478,10 +502,101 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [toastMessage]);
 
+  const getStageOffset = useCallback((el: HTMLElement, force = false): { left: number; top: number } => {
+    const now = performance.now();
+    const cached = stageRectCacheRef.current;
+    if (!force && cached && now - cached.at < 120) {
+      return cached;
+    }
+    const rect = el.getBoundingClientRect();
+    const next = { left: rect.left, top: rect.top, at: now };
+    stageRectCacheRef.current = next;
+    return next;
+  }, []);
+
+  const applyLiveViewport = useCallback((nextVp: BoardViewport, flushSync = false) => {
+    viewportRef.current = nextVp;
+    const worldEl = worldRef.current;
+    if (worldEl) {
+      worldEl.style.transform = `translate3d(${nextVp.x}px, ${nextVp.y}px, 0) scale(${nextVp.zoom})`;
+      worldEl.style.setProperty('--sb-zoom', String(nextVp.zoom));
+      worldEl.classList.toggle('is-high-zoom', nextVp.zoom > 4);
+    }
+    const stageEl = stageRef.current;
+    if (stageEl) {
+      const scaledGridSize = computeScaledGridSize(nextVp.zoom);
+      stageEl.style.backgroundPosition = `${nextVp.x}px ${nextVp.y}px`;
+      stageEl.style.backgroundSize = `${scaledGridSize}px ${scaledGridSize}px`;
+    }
+    viewportBusRef.current?.emit({
+      viewport: nextVp,
+      stageWidth: stageSizeRef.current.width,
+      stageHeight: stageSizeRef.current.height,
+    });
+    if (flushSync) {
+      if (viewportRafRef.current !== null) {
+        window.cancelAnimationFrame(viewportRafRef.current);
+        viewportRafRef.current = null;
+      }
+      setViewport(nextVp);
+      return;
+    }
+    if (viewportRafRef.current === null) {
+      viewportRafRef.current = window.requestAnimationFrame(() => {
+        viewportRafRef.current = null;
+        setViewport(viewportRef.current);
+      });
+    }
+  }, []);
+
+  const scheduleLiveDragItems = useCallback((nextItems: BoardItem[]) => {
+    itemsRef.current = nextItems;
+    pendingDragItemsRef.current = nextItems;
+    if (dragHistoryRafRef.current === null) {
+      dragHistoryRafRef.current = window.requestAnimationFrame(() => {
+        dragHistoryRafRef.current = null;
+        const latest = pendingDragItemsRef.current;
+        if (latest) {
+          setHistory((prev) => ({ ...prev, present: latest }));
+        }
+      });
+    }
+  }, []);
+
+  const cancelLiveDragItems = useCallback(() => {
+    if (dragHistoryRafRef.current !== null) {
+      window.cancelAnimationFrame(dragHistoryRafRef.current);
+      dragHistoryRafRef.current = null;
+    }
+    pendingDragItemsRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    viewportBusRef.current?.emit({
+      viewport,
+      stageWidth: stageSize.width,
+      stageHeight: stageSize.height,
+    });
+  }, [stageSize.height, stageSize.width, viewport]);
+
+  useEffect(() => {
+    return () => {
+      if (viewportRafRef.current !== null) {
+        window.cancelAnimationFrame(viewportRafRef.current);
+        viewportRafRef.current = null;
+      }
+      if (dragHistoryRafRef.current !== null) {
+        window.cancelAnimationFrame(dragHistoryRafRef.current);
+        dragHistoryRafRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     const el = stageRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
+      stageRectCacheRef.current = null;
       const rect = entries[0]?.contentRect;
       if (rect) setStageSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
     });
@@ -574,8 +689,16 @@ export function App() {
       setBoardDoc({ ...res.document, items: normalizedItems });
       revisionRef.current = res.revisionId;
       setRevisionId(res.revisionId);
+      upgradedPreviewAssetsRef.current.clear();
+      if (viewportRafRef.current !== null) {
+        window.cancelAnimationFrame(viewportRafRef.current);
+        viewportRafRef.current = null;
+      }
+      cancelLiveDragItems();
+      const initialVp = res.document.viewport ?? { x: 0, y: 0, zoom: 1 };
+      viewportRef.current = initialVp;
       setHistory(createHistory(normalizedItems));
-      setViewport(res.document.viewport ?? { x: 0, y: 0, zoom: 1 });
+      setViewport(initialVp);
       setLinkedAssets(res.linkedAssets ?? {});
       setEmbeddedBlobs(nextBlobs);
       setSaveState('saved');
@@ -589,7 +712,7 @@ export function App() {
     } finally {
       setLoadingBoard(false);
     }
-  }, [revokeAllBlobs, showToast]);
+  }, [cancelLiveDragItems, revokeAllBlobs, showToast]);
 
   const requestOpenBoard = useCallback((assetId: string) => {
     const current = activeBoardRef.current;
@@ -1749,7 +1872,23 @@ export function App() {
       }
       if (mod && e.key === '0') {
         e.preventDefault();
-        setViewport((vp) => zoomAtScreenPoint(vp, 1, stageSize.width / 2, stageSize.height / 2));
+        applyLiveViewport(zoomAtScreenPoint(viewportRef.current, 1, stageSize.width / 2, stageSize.height / 2), true);
+        return;
+      }
+      if (mod && (e.key === '=' || e.key === '+' || e.code === 'NumpadAdd')) {
+        e.preventDefault();
+        applyLiveViewport(
+          zoomAtScreenPoint(viewportRef.current, viewportRef.current.zoom * 1.25, stageSize.width / 2, stageSize.height / 2),
+          true,
+        );
+        return;
+      }
+      if (mod && (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract')) {
+        e.preventDefault();
+        applyLiveViewport(
+          zoomAtScreenPoint(viewportRef.current, viewportRef.current.zoom / 1.25, stageSize.width / 2, stageSize.height / 2),
+          true,
+        );
         return;
       }
       if (e.shiftKey && !mod && !e.altKey && e.code === 'Digit1') {
@@ -1848,7 +1987,7 @@ export function App() {
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, [boardSearchOpen, commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, cutSelectedToInternalClipboard, handleHostPaste, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showActionUndo, showToast, stageSize.height, stageSize.width]);
+  }, [applyLiveViewport, boardSearchOpen, commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, cutSelectedToInternalClipboard, handleHostPaste, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showActionUndo, showToast, stageSize.height, stageSize.width]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -1870,16 +2009,17 @@ export function App() {
         IS_MAC,
       );
       if (intent === 'pan') {
-        setViewport((vp) => ({
-          ...vp,
-          x: vp.x - e.deltaX,
-          y: vp.y - e.deltaY,
-        }));
+        const cur = viewportRef.current;
+        applyLiveViewport({
+          ...cur,
+          x: cur.x - e.deltaX,
+          y: cur.y - e.deltaY,
+        });
         return;
       }
-      const rect = el.getBoundingClientRect();
-      const sx = e.clientX - rect.left;
-      const sy = e.clientY - rect.top;
+      const offset = getStageOffset(el);
+      const sx = e.clientX - offset.left;
+      const sy = e.clientY - offset.top;
       const rawDelta = e.deltaMode === 1
         ? e.deltaY * 24
         : e.deltaMode === 2
@@ -1888,17 +2028,18 @@ export function App() {
       const clamped = Math.max(-240, Math.min(240, rawDelta));
       const sensitivity = (e.ctrlKey || e.metaKey) ? 0.008 : 0.0018;
       const factor = Math.exp(-clamped * sensitivity);
-      setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
+      const cur = viewportRef.current;
+      applyLiveViewport(zoomAtScreenPoint(cur, cur.zoom * factor, sx, sy));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [boardDoc]);
+  }, [applyLiveViewport, boardDoc, getStageOffset]);
 
   const handleStageMouseDown = (e: ReactMouseEvent) => {
     setContextMenu(null);
     if (!stageRef.current || !boardDoc) return;
     if (e.button === 2) return;
-    const rect = stageRef.current.getBoundingClientRect();
+    const rect = getStageOffset(stageRef.current, true);
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     const world = screenToWorld(viewportRef.current, sx, sy);
@@ -1910,7 +2051,7 @@ export function App() {
       const startY = e.clientY;
       document.body.style.cursor = 'grabbing';
       const onMove = (ev: MouseEvent) => {
-        setViewport({
+        applyLiveViewport({
           ...startVp,
           x: startVp.x + (ev.clientX - startX),
           y: startVp.y + (ev.clientY - startY),
@@ -1920,6 +2061,7 @@ export function App() {
         document.body.style.cursor = '';
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
+        applyLiveViewport(viewportRef.current, true);
       };
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
@@ -2478,16 +2620,17 @@ export function App() {
 
       if (activeClones) {
         const movedClones = activeClones.map((clone) => moveItemBy(clone, dx, dy));
-        setHistory((prev) => ({ ...prev, present: [...baseItems, ...movedClones] }));
+        scheduleLiveDragItems([...baseItems, ...movedClones]);
       } else {
         const next = baseItems.map((it) => (dragIds.has(it.id) ? moveItemBy(it, dx, dy) : it));
-        setHistory((prev) => ({ ...prev, present: next }));
+        scheduleLiveDragItems(next);
       }
     };
 
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      cancelLiveDragItems();
       document.body.style.cursor = '';
       setSnapGuides([]);
       if (!moved && enterEditOnClick) {
@@ -2526,7 +2669,7 @@ export function App() {
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
-  }, [activeTool, commitItems, selectedIds, snapEnabled, spaceHeld]);
+  }, [activeTool, cancelLiveDragItems, commitItems, scheduleLiveDragItems, selectedIds, snapEnabled, spaceHeld]);
 
   const handleStartVectorResize = useCallback((
     e: ReactMouseEvent,
@@ -2594,12 +2737,13 @@ export function App() {
         }
         return it;
       });
-      setHistory((prev) => ({ ...prev, present: next }));
+      scheduleLiveDragItems(next);
     };
 
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      cancelLiveDragItems();
       if (!didMove) return;
       const finalItems = itemsRef.current;
       editVersionRef.current += 1;
@@ -2610,7 +2754,7 @@ export function App() {
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
-  }, []);
+  }, [cancelLiveDragItems, scheduleLiveDragItems]);
 
   const handleStartLineHandleDrag = useCallback((
     e: ReactMouseEvent,
@@ -2620,6 +2764,7 @@ export function App() {
     if (item.locked) return;
     const stageEl = stageRef.current;
     if (!stageEl) return;
+    const stageOffset = getStageOffset(stageEl, true);
     const baseItems = itemsRef.current;
     let didMove = false;
     const itemsMap = new Map(baseItems.map((it) => [it.id, it]));
@@ -2633,8 +2778,7 @@ export function App() {
     const onMove = (ev: MouseEvent) => {
       if (ev.clientX === e.clientX && ev.clientY === e.clientY) return;
       didMove = true;
-      const rect = stageEl.getBoundingClientRect();
-      const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
+      const pt = screenToWorld(viewportRef.current, ev.clientX - stageOffset.left, ev.clientY - stageOffset.top);
 
       const next = baseItems.map((it) => {
         if (it.id !== item.id) return it;
@@ -2721,12 +2865,13 @@ export function App() {
 
         return it;
       });
-      setHistory((prev) => ({ ...prev, present: next }));
+      scheduleLiveDragItems(next);
     };
 
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      cancelLiveDragItems();
       if (!didMove) return;
       const finalItems = itemsRef.current;
       editVersionRef.current += 1;
@@ -2737,7 +2882,7 @@ export function App() {
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
-  }, []);
+  }, [cancelLiveDragItems, getStageOffset, scheduleLiveDragItems]);
 
   const handleResetLineCurve = useCallback((item: ShapeBoardItem | ConnectorBoardItem) => {
     if (item.locked) return;
@@ -2793,7 +2938,7 @@ export function App() {
         const next = baseItems.map((it) =>
           it.id === item.id ? { ...it, crop: { x: nx, y: ny, w: nw, h: nh } } : it,
         );
-        setHistory((prev) => ({ ...prev, present: next }));
+        scheduleLiveDragItems(next);
         return;
       }
 
@@ -2840,12 +2985,13 @@ export function App() {
       }
 
       const next = baseItems.map((it) => (it.id === item.id ? { ...it, x, y, w, h } : it));
-      setHistory((prev) => ({ ...prev, present: next }));
+      scheduleLiveDragItems(next);
     };
 
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      cancelLiveDragItems();
       setSnapGuides([]);
       if (!didMove) return;
       const finalItems = itemsRef.current;
@@ -2857,7 +3003,7 @@ export function App() {
 
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
-  }, [croppingId, snapEnabled]);
+  }, [cancelLiveDragItems, croppingId, scheduleLiveDragItems, snapEnabled]);
 
   const handleStartLibraryAssetDrag = useCallback((
     asset: AssetSummary,
@@ -3236,6 +3382,38 @@ export function App() {
       return next;
     });
   }, []);
+
+  const handleCopyColor = useCallback((hex: string) => {
+    void navigator.clipboard?.writeText(hex).catch(() => undefined);
+    setStrokeColor(hex);
+    showToast(translate(localeRef.current, 'pickedColorToast', { color: hex }));
+  }, [showToast]);
+
+  const handleDoubleClickMedia = useCallback((node: ImageBoardItem | VideoBoardItem | AudioBoardItem) => {
+    if (node.source.kind === 'asset') {
+      void hostBridge.invokeCommand('board.reveal-asset', {
+        assetId: node.source.assetId,
+        openViewer: true,
+      });
+    }
+  }, []);
+
+  const handleNodeUpdateItem = useCallback((id: string, patch: Partial<BoardItem>, commit?: boolean) => {
+    updateItem(id, patch as Record<string, unknown>, commit);
+  }, [updateItem]);
+
+  const handleCollapseMinimap = useCallback(() => {
+    setShowMinimap(false);
+  }, []);
+
+  const handleJumpToWorld = useCallback((wx: number, wy: number) => {
+    const cur = viewportRef.current;
+    applyLiveViewport({
+      ...cur,
+      x: stageSizeRef.current.width / 2 - wx * cur.zoom,
+      y: stageSizeRef.current.height / 2 - wy * cur.zoom,
+    });
+  }, [applyLiveViewport]);
 
   const missingAssetItems = useMemo(() => items.filter((item) => {
     if ((item.kind !== 'image' && item.kind !== 'video' && item.kind !== 'audio') || item.source.kind !== 'asset') return false;
@@ -3990,9 +4168,9 @@ export function App() {
           }}
           onMouseMove={(e) => {
             if (!stageRef.current) return;
-            const rect = stageRef.current.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
+            const offset = getStageOffset(stageRef.current);
+            const sx = e.clientX - offset.left;
+            const sy = e.clientY - offset.top;
             pointerStagePosRef.current = { x: sx, y: sy };
             if (e.shiftKey && !shiftHeld) setShiftHeld(true);
             else if (!e.shiftKey && shiftHeld) setShiftHeld(false);
@@ -4010,14 +4188,7 @@ export function App() {
           }}
           ref={stageRef}
           style={(() => {
-            let gridWorldStep = 24;
-            while (gridWorldStep * viewport.zoom < 14 && gridWorldStep < 1536) {
-              gridWorldStep *= 2;
-            }
-            while (gridWorldStep * viewport.zoom > 56 && gridWorldStep > 6) {
-              gridWorldStep /= 2;
-            }
-            const scaledGridSize = gridWorldStep * viewport.zoom;
+            const scaledGridSize = computeScaledGridSize(viewport.zoom);
             let stageCursor: string | undefined;
             if (!spaceHeld && activeTool !== 'hand') {
               if (activeTool === 'pen') {
@@ -4049,9 +4220,10 @@ export function App() {
           ) : (
             <>
               <div
-                className="sb-world"
+                className={`sb-world${viewport.zoom > 4 ? ' is-high-zoom' : ''}`}
+                ref={worldRef}
                 style={{
-                  transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
+                  transform: `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.zoom})`,
                   '--sb-zoom': viewport.zoom,
                 } as CSSProperties}
               >
@@ -4062,15 +4234,11 @@ export function App() {
                   items={annotationItems}
                   locale={locale}
                   onChangeEditingId={beginEditNode}
-                  onCopyColor={(hex) => {
-                    void navigator.clipboard?.writeText(hex).catch(() => undefined);
-                    setStrokeColor(hex);
-                    showToast(translate(locale, 'pickedColorToast', { color: hex }));
-                  }}
+                  onCopyColor={handleCopyColor}
                   onPointerDownNode={handleNodePointerDown}
                   onStartResize={handleStartResize}
                   onToggleFrameCollapse={toggleFrameCollapsed}
-                  onUpdateItem={(id, patch, commit) => updateItem(id, patch, commit)}
+                  onUpdateItem={handleNodeUpdateItem}
                   selectedIds={selectedIds}
                 />
 
@@ -4079,13 +4247,24 @@ export function App() {
                   const isAudio = item.kind === 'audio' || (item.kind === 'image' && linked?.mediaType === 'audio');
                   const isGif = item.kind === 'image' && isGifMediaItem(item, linked);
                   const gifPlaying = isGif && item.autoPlay !== false && !dynamicMediaPaused;
+                  const cropFactor = item.kind === 'image' && item.crop
+                    ? Math.max(1 / Math.max(0.05, item.crop.w), 1 / Math.max(0.05, item.crop.h))
+                    : 1;
+                  const effectiveScreenEdge = Math.max(item.w, item.h) * cropFactor * viewport.zoom;
+                  const linkedAssetId = item.source.kind === 'asset' ? item.source.assetId : null;
+                  const isLinkedImage = linkedAssetId !== null && (!linked || linked.mediaType === 'image');
+                  if (isLinkedImage && linkedAssetId && !isGif && effectiveScreenEdge >= 480) {
+                    upgradedPreviewAssetsRef.current.add(linkedAssetId);
+                  }
+                  const usePreviewForAsset = isLinkedImage && linkedAssetId !== null
+                    && (effectiveScreenEdge >= 480 || upgradedPreviewAssetsRef.current.has(linkedAssetId));
                   const mediaKind = isAudio || item.kind === 'video' || gifPlaying
                     ? 'source'
                     : isGif
                       ? 'thumbnail'
-                      : (Math.max(item.w, item.h) * viewport.zoom < 520 || (linked && linked.mediaType !== 'image'))
-                        ? 'thumbnail'
-                        : 'preview';
+                      : usePreviewForAsset
+                        ? 'preview'
+                        : 'thumbnail';
                   const src = item.source.kind === 'embedded'
                     ? embeddedBlobs[item.source.attachmentId]?.blobUrl ?? ''
                     : hostBridge.buildLibraryMediaUrl(mediaKind, item.source.assetId);
@@ -4107,17 +4286,10 @@ export function App() {
                         key={item.id}
                         linkedAsset={linked}
                         locale={locale}
-                        onDoubleClickNode={(node) => {
-                          if (node.source.kind === 'asset') {
-                            void hostBridge.invokeCommand('board.reveal-asset', {
-                              assetId: node.source.assetId,
-                              openViewer: true,
-                            });
-                          }
-                        }}
+                        onDoubleClickNode={handleDoubleClickMedia}
                         onPointerDownNode={handleNodePointerDown}
                         onStartResize={handleStartResize}
-                        onUpdateItem={(id, patch, commit) => updateItem(id, patch, commit)}
+                        onUpdateItem={handleNodeUpdateItem}
                         selected={selectedIds.has(item.id)}
                         src={src}
                       />
@@ -4132,24 +4304,18 @@ export function App() {
                       key={item.id}
                       linkedAsset={linked}
                       locale={locale}
-                      onDoubleClickNode={(node) => {
-                        if (node.source.kind === 'asset') {
-                          void hostBridge.invokeCommand('board.reveal-asset', {
-                            assetId: node.source.assetId,
-                            openViewer: true,
-                          });
-                        }
-                      }}
+                      onDoubleClickNode={handleDoubleClickMedia}
                       onExtractVideoFrame={handleExtractVideoFrame}
                       onGlobalResumeConsumed={markDynamicVideoResumed}
                       onPointerDownNode={handleNodePointerDown}
                       onStartResize={handleStartResize}
-                      onUpdateItem={(id, patch, commit) => updateItem(id, patch, commit)}
+                      onUpdateItem={handleNodeUpdateItem}
                       registerImageEl={registerImageEl}
                       registerVideoEl={registerVideoEl}
                       resumeAfterGlobalPause={resumeDynamicVideoIds.has(item.id)}
                       selected={selectedIds.has(item.id)}
                       src={src}
+                      viewportBus={viewportBusRef.current!}
                     />
                   );
                 })}
@@ -4473,14 +4639,8 @@ export function App() {
                       canvasWidth={stageSize.width}
                       collapseTitle={translate(locale, 'collapseLabel')}
                       items={visibleItems}
-                      onCollapse={() => setShowMinimap(false)}
-                      onJumpToWorld={(wx, wy) => {
-                        setViewport((vp) => ({
-                          ...vp,
-                          x: stageSize.width / 2 - wx * vp.zoom,
-                          y: stageSize.height / 2 - wy * vp.zoom,
-                        }));
-                      }}
+                      onCollapse={handleCollapseMinimap}
+                      onJumpToWorld={handleJumpToWorld}
                       viewport={viewport}
                     />
                   ) : (

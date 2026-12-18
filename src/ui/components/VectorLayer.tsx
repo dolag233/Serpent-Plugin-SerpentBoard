@@ -1,4 +1,4 @@
-import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
+import { memo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 
 import { resolveAnchorPoint, type SnapGuide } from '../canvas/layout';
 import { shouldPrioritizeItemDragFromHandle } from '../canvas/hit-testing';
@@ -138,7 +138,7 @@ export function resolveShapeLineEnds(item: ShapeBoardItem): {
   return { startHead, endHead };
 }
 
-export function VectorLayer({
+export const VectorLayer = memo(function VectorLayer({
   allItems,
   selectedIds,
   zoom,
@@ -550,4 +550,4 @@ export function VectorLayer({
       )}
     </svg>
   );
-}
+});

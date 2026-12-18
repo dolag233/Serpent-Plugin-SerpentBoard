@@ -1,5 +1,6 @@
 import {
   memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -11,6 +12,17 @@ import { hostBridge } from '../bridge';
 import type { Locale } from '../i18n';
 import { translate } from '../i18n';
 import { shouldPrioritizeItemDragFromHandle } from '../canvas/hit-testing';
+import {
+  BOARD_MID_MIP_MAX_EDGE,
+  boardLargeImageCache,
+  computeCardViewportSlice,
+  drawSliceFromTilePyramid,
+  isSliceStillCoveringViewport,
+  type BoardViewportBus,
+  type BoardViewportSnapshot,
+  type CardViewportSlice,
+  type LargeImageDetailPyramid,
+} from '../canvas/large-image-cache';
 import type { AssetSummary, ImageBoardItem, VideoBoardItem } from '../types';
 import { SbIcon } from './Icons';
 
@@ -31,6 +43,7 @@ interface MediaNodeProps {
   isCropping: boolean;
   linkedAsset?: AssetSummary;
   locale: Locale;
+  viewportBus: BoardViewportBus;
   onPointerDownNode: (e: ReactMouseEvent, item: ImageBoardItem | VideoBoardItem) => void;
   onDoubleClickNode: (item: ImageBoardItem | VideoBoardItem) => void;
   onUpdateItem: (id: string, patch: Partial<ImageBoardItem> | Partial<VideoBoardItem>, commit?: boolean) => void;
@@ -50,6 +63,7 @@ export const MediaNode = memo(function MediaNode({
   isCropping,
   linkedAsset,
   locale,
+  viewportBus,
   onPointerDownNode,
   onDoubleClickNode,
   onUpdateItem,
@@ -61,12 +75,21 @@ export const MediaNode = memo(function MediaNode({
   resumeAfterGlobalPause = false,
   onGlobalResumeConsumed,
 }: MediaNodeProps) {
+  const nodeRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const detailCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const resumedAfterGlobalPauseRef = useRef(false);
+  const retainedCacheKeyRef = useRef<string | null>(null);
+  const activeFullSourceRef = useRef<{ cacheKey: string; url: string } | null>(null);
+  const renderedSliceRef = useRef<CardViewportSlice | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+
   const [hovered, setHovered] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [displayedSrc, setDisplayedSrc] = useState<string>('');
+  const [isLargeSource, setIsLargeSource] = useState(false);
+  const [activeSourceReadyNonce, setActiveSourceReadyNonce] = useState(0);
   const [staticGifSrc, setStaticGifSrc] = useState<string>('');
   const [fallbackMode, setFallbackMode] = useState(false);
   const [currentTime, setCurrentTime] = useState(item.kind === 'video' ? item.posterTime : 0);
@@ -79,62 +102,6 @@ export const MediaNode = memo(function MediaNode({
   const assetKey = item.source.kind === 'asset' ? `asset:${item.source.assetId}` : `emb:${item.source.attachmentId}`;
   const displayedSrcRef = useRef(displayedSrc);
   displayedSrcRef.current = displayedSrc;
-
-  // Reset painted URL only when the underlying item source changes, not on LOD switches.
-  useEffect(() => {
-    setDisplayedSrc('');
-    setStaticGifSrc('');
-    setFallbackMode(false);
-    resumedAfterGlobalPauseRef.current = false;
-  }, [assetKey]);
-
-  // Preload image LOD changes off-screen so thumbnail <-> preview swaps never flash blank/black.
-  useEffect(() => {
-    if (item.kind !== 'image') return;
-    if (!src) {
-      if (!displayedSrcRef.current) setFallbackMode(true);
-      return;
-    }
-    if (src === displayedSrcRef.current) return;
-
-    let cancelled = false;
-    const thumbnailUrl = item.source.kind === 'asset'
-      ? hostBridge.buildLibraryMediaUrl('thumbnail', item.source.assetId)
-      : '';
-
-    const loadUrl = (url: string, isRetry: boolean) => {
-      const loader = new Image();
-      loader.crossOrigin = 'anonymous';
-      loader.onload = () => {
-        if (cancelled) return;
-        setDisplayedSrc(url);
-        setFallbackMode(false);
-        if (!item.naturalWidth && loader.naturalWidth > 0) {
-          onUpdateItem(item.id, {
-            naturalWidth: loader.naturalWidth,
-            naturalHeight: loader.naturalHeight,
-          }, false);
-        }
-      };
-      loader.onerror = () => {
-        if (cancelled) return;
-        if (!isRetry && thumbnailUrl && url !== thumbnailUrl) {
-          loadUrl(thumbnailUrl, true);
-          return;
-        }
-        // Keep previously painted LOD if we already have one; only show fallback if nothing loaded yet.
-        if (!displayedSrcRef.current) {
-          setFallbackMode(true);
-        }
-      };
-      loader.src = url;
-    };
-
-    loadUrl(src, false);
-    return () => {
-      cancelled = true;
-    };
-  }, [assetKey, item.id, item.kind, item.naturalWidth, item.source, onUpdateItem, src]);
 
   const isEmbedded = item.source.kind === 'embedded';
   const isMissing = item.source.kind === 'asset'
@@ -152,6 +119,184 @@ export const MediaNode = memo(function MediaNode({
         )
   );
   const gifAutoPlay = item.kind === 'image' ? item.autoPlay !== false && !forcePaused : false;
+
+  const fileLabel = useMemo(() => {
+    const name = item.source.kind === 'embedded'
+      ? item.source.fileName
+      : (linkedAsset?.displayName ?? item.source.assetId);
+    const dot = name.lastIndexOf('.');
+    const ext = dot > 0 ? name.slice(dot + 1).toUpperCase() : '';
+    return { name, ext };
+  }, [item.source, linkedAsset?.displayName]);
+
+  const isSvg = useMemo(() => {
+    if (/\.svg$/iu.test(fileLabel.name.trim())) return true;
+    const cleanSrc = src.split(/[?#]/u, 1)[0] ?? '';
+    return /\.svg$/iu.test(cleanSrc) || /^data:image\/svg\+xml/iu.test(src);
+  }, [fileLabel.name, src]);
+
+  const crop = item.kind === 'image' ? (item.crop ?? { x: 0, y: 0, w: 1, h: 1 }) : { x: 0, y: 0, w: 1, h: 1 };
+  const itemFlipX = item.kind === 'image' ? Boolean(item.flipX) : false;
+  const itemFlipY = item.kind === 'image' ? Boolean(item.flipY) : false;
+  const safeX = Number.isFinite(item.x) ? item.x : 0;
+  const safeY = Number.isFinite(item.y) ? item.y : 0;
+  const safeW = Number.isFinite(item.w) ? Math.max(40, item.w) : 300;
+  const safeH = Number.isFinite(item.h) ? Math.max(40, item.h) : 200;
+
+  const releaseRetainedCacheKey = useCallback(() => {
+    if (retainedCacheKeyRef.current) {
+      boardLargeImageCache.release(retainedCacheKeyRef.current);
+      retainedCacheKeyRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+      releaseRetainedCacheKey();
+    };
+  }, [releaseRetainedCacheKey]);
+
+  // Reset painted URL only when the underlying item source changes, not on LOD switches.
+  useEffect(() => {
+    setDisplayedSrc('');
+    setIsLargeSource(false);
+    setStaticGifSrc('');
+    setFallbackMode(false);
+    activeFullSourceRef.current = null;
+    renderedSliceRef.current = null;
+    resumedAfterGlobalPauseRef.current = false;
+  }, [assetKey]);
+
+  // Preload image LOD changes off-screen and convert >2048px images into <=2048px mid-mips
+  // so 80+ MP bitmaps never blow past Chromium's cc::GpuImageDecodeCache.
+  useEffect(() => {
+    if (item.kind !== 'image') return;
+    if (!src) {
+      if (!displayedSrcRef.current) setFallbackMode(true);
+      return;
+    }
+
+    let cancelled = false;
+    const thumbnailUrl = item.source.kind === 'asset'
+      ? hostBridge.buildLibraryMediaUrl('thumbnail', item.source.assetId)
+      : '';
+
+    if (isGif || isSvg) {
+      if (src === displayedSrcRef.current) return;
+      const loadDirect = (url: string, isRetry: boolean) => {
+        const loader = new Image();
+        loader.crossOrigin = 'anonymous';
+        loader.onload = () => {
+          if (cancelled) return;
+          releaseRetainedCacheKey();
+          activeFullSourceRef.current = null;
+          setIsLargeSource(false);
+          setDisplayedSrc(url);
+          setFallbackMode(false);
+          if (!item.naturalWidth && loader.naturalWidth > 0) {
+            onUpdateItem(item.id, {
+              naturalWidth: loader.naturalWidth,
+              naturalHeight: loader.naturalHeight,
+            }, false);
+          }
+        };
+        loader.onerror = () => {
+          if (cancelled) return;
+          if (!isRetry && thumbnailUrl && url !== thumbnailUrl) {
+            loadDirect(thumbnailUrl, true);
+            return;
+          }
+          if (!displayedSrcRef.current) setFallbackMode(true);
+        };
+        loader.src = url;
+      };
+      loadDirect(src, false);
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const cw = Math.max(0.05, crop.w);
+    const ch = Math.max(0.05, crop.h);
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    const snap = viewportBus.getSnapshot();
+    const currentScreenEdge = Math.max(safeW / cw, safeH / ch) * snap.viewport.zoom * dpr;
+    const eagerTiles = currentScreenEdge > 1200;
+
+    const loadThroughCache = (url: string, isRetry: boolean) => {
+      const cacheKey = `${assetKey}:${url}`;
+      boardLargeImageCache
+        .acquireMidMip({
+          cacheKey,
+          sourceUrl: url,
+          isGif: false,
+          fileName: fileLabel.name,
+          eagerTiles,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          if (retainedCacheKeyRef.current !== cacheKey) {
+            releaseRetainedCacheKey();
+            boardLargeImageCache.retain(cacheKey);
+            retainedCacheKeyRef.current = cacheKey;
+          }
+          activeFullSourceRef.current = { cacheKey, url };
+          setIsLargeSource(res.isLarge);
+          setDisplayedSrc(res.displayUrl);
+          setFallbackMode(false);
+          setActiveSourceReadyNonce((n) => n + 1);
+          const isFullSourceUrl = !thumbnailUrl || url !== thumbnailUrl;
+          if (
+            res.naturalWidth > 0 &&
+            res.naturalHeight > 0 &&
+            (!item.naturalWidth ||
+              (isFullSourceUrl &&
+                (item.naturalWidth !== res.naturalWidth || item.naturalHeight !== res.naturalHeight)))
+          ) {
+            onUpdateItem(item.id, {
+              naturalWidth: res.naturalWidth,
+              naturalHeight: res.naturalHeight,
+            }, false);
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          if (!isRetry && thumbnailUrl && url !== thumbnailUrl) {
+            loadThroughCache(thumbnailUrl, true);
+            return;
+          }
+          if (!displayedSrcRef.current) {
+            setFallbackMode(true);
+          }
+        });
+    };
+
+    loadThroughCache(src, false);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    assetKey,
+    crop.h,
+    crop.w,
+    fileLabel.name,
+    isGif,
+    isSvg,
+    item.id,
+    item.kind,
+    item.naturalWidth,
+    item.source,
+    onUpdateItem,
+    releaseRetainedCacheKey,
+    safeH,
+    safeW,
+    src,
+    viewportBus,
+  ]);
 
   // Capture static frame 0 for embedded GIFs when auto-play is turned off.
   useEffect(() => {
@@ -182,14 +327,194 @@ export const MediaNode = memo(function MediaNode({
     };
   }, [displayedSrc, gifAutoPlay, isEmbedded, isGif]);
 
-  const fileLabel = useMemo(() => {
-    const name = item.source.kind === 'embedded'
-      ? item.source.fileName
-      : (linkedAsset?.displayName ?? item.source.assetId);
-    const dot = name.lastIndexOf('.');
-    const ext = dot > 0 ? name.slice(dot + 1).toUpperCase() : '';
-    return { name, ext };
-  }, [item.source, linkedAsset?.displayName]);
+  // Viewport-clamped detail tile canvas for high-zoom / large-image rendering (up to 6400% zoom).
+  // Runs via direct DOM/Canvas updates from `viewportBus` without triggering React re-renders!
+  useEffect(() => {
+    if (item.kind !== 'image' || isGif || isSvg || fallbackMode || !displayedSrc) {
+      return;
+    }
+    const activeSource = activeFullSourceRef.current;
+    if (!activeSource) return;
+
+    let disposed = false;
+    const cw = Math.max(0.05, crop.w);
+    const ch = Math.max(0.05, crop.h);
+    const rotationDeg = item.rotation || 0;
+    const flipX = itemFlipX;
+    const flipY = itemFlipY;
+
+    const deactivateDetailCanvas = () => {
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+      renderedSliceRef.current = null;
+      const canvas = detailCanvasRef.current;
+      if (canvas && canvas.style.display !== 'none') {
+        canvas.style.display = 'none';
+        canvas.width = 1;
+        canvas.height = 1;
+      }
+      if (imgRef.current && imgRef.current.style.visibility === 'hidden') {
+        imgRef.current.style.visibility = '';
+      }
+      if (nodeRef.current?.dataset.detailCanvas) {
+        delete nodeRef.current.dataset.detailCanvas;
+      }
+    };
+
+    const paintDetailSlice = (snap: BoardViewportSnapshot, pyramid: LargeImageDetailPyramid) => {
+      if (disposed) return;
+      const canvas = detailCanvasRef.current;
+      if (!canvas) return;
+      const slice = computeCardViewportSlice({
+        cardX: safeX,
+        cardY: safeY,
+        cardW: safeW,
+        cardH: safeH,
+        rotationDeg,
+        viewport: snap.viewport,
+        stageWidth: snap.stageWidth,
+        stageHeight: snap.stageHeight,
+      });
+
+      if (!slice) {
+        // Card is zoomed-in but currently panned completely outside the padded screen viewport:
+        // keep both detail canvas and <img> hidden so Blink allocates zero off-screen tiles.
+        renderedSliceRef.current = null;
+        canvas.style.display = 'none';
+        canvas.width = 1;
+        canvas.height = 1;
+        if (imgRef.current) {
+          imgRef.current.style.visibility = 'hidden';
+        }
+        return;
+      }
+
+      canvas.style.display = 'block';
+      canvas.style.left = `${slice.x}px`;
+      canvas.style.top = `${slice.y}px`;
+      canvas.style.width = `${slice.w}px`;
+      canvas.style.height = `${slice.h}px`;
+
+      const ok = drawSliceFromTilePyramid({
+        canvas,
+        pyramid,
+        slice,
+        cardW: safeW,
+        cardH: safeH,
+        crop,
+        flipX,
+        flipY,
+        zoom: snap.viewport.zoom,
+      });
+
+      if (ok) {
+        renderedSliceRef.current = slice;
+        if (imgRef.current) {
+          imgRef.current.style.visibility = 'hidden';
+        }
+        if (nodeRef.current) {
+          nodeRef.current.dataset.detailCanvas = 'active';
+        }
+      } else {
+        deactivateDetailCanvas();
+      }
+    };
+
+    const evaluateViewport = (snap: BoardViewportSnapshot, forcePaint = false) => {
+      if (disposed) return;
+      const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+      const fullBoxScreenEdge = Math.max(safeW / cw, safeH / ch) * snap.viewport.zoom * dpr;
+      if (isLargeSource && fullBoxScreenEdge > 1200 && fullBoxScreenEdge <= BOARD_MID_MIP_MAX_EDGE) {
+        // Pre-warm tile pyramid slightly ahead of crossing 2048px so high-zoom transition is instant.
+        if (!boardLargeImageCache.getCachedDetailPyramid(activeSource.cacheKey, activeSource.url)) {
+          void boardLargeImageCache.acquireDetailPyramid(activeSource.cacheKey, activeSource.url);
+        }
+      }
+      const threshold = isLargeSource ? BOARD_MID_MIP_MAX_EDGE : 2560;
+      if (fullBoxScreenEdge <= threshold) {
+        deactivateDetailCanvas();
+        return;
+      }
+
+      const cachedPyramid = boardLargeImageCache.getCachedDetailPyramid(
+        activeSource.cacheKey,
+        activeSource.url,
+      );
+      if (!cachedPyramid) {
+        void boardLargeImageCache
+          .acquireDetailPyramid(activeSource.cacheKey, activeSource.url)
+          .then((pyr) => {
+            if (!disposed && pyr) {
+              evaluateViewport(viewportBus.getSnapshot(), true);
+            }
+          });
+        return;
+      }
+
+      const prevSlice = renderedSliceRef.current;
+      if (
+        !forcePaint &&
+        prevSlice &&
+        isSliceStillCoveringViewport(prevSlice, snap, {
+          cardX: safeX,
+          cardY: safeY,
+          cardW: safeW,
+          cardH: safeH,
+          rotationDeg,
+        })
+      ) {
+        const zoomDrift = Math.abs(snap.viewport.zoom - prevSlice.zoom) / Math.max(0.01, prevSlice.zoom);
+        if (zoomDrift > 0.02) {
+          if (settleTimerRef.current !== null) {
+            window.clearTimeout(settleTimerRef.current);
+          }
+          settleTimerRef.current = window.setTimeout(() => {
+            settleTimerRef.current = null;
+            if (!disposed) {
+              evaluateViewport(viewportBus.getSnapshot(), true);
+            }
+          }, 80);
+        }
+        return;
+      }
+
+      if (settleTimerRef.current !== null) {
+        window.clearTimeout(settleTimerRef.current);
+        settleTimerRef.current = null;
+      }
+      paintDetailSlice(snap, cachedPyramid);
+    };
+
+    // Force an immediate slice update when card geometry / crop / flip / source changes
+    renderedSliceRef.current = null;
+    evaluateViewport(viewportBus.getSnapshot(), true);
+    const unsub = viewportBus.subscribe((snap) => evaluateViewport(snap, false));
+
+    return () => {
+      disposed = true;
+      unsub();
+      deactivateDetailCanvas();
+    };
+  }, [
+    activeSourceReadyNonce,
+    crop,
+    displayedSrc,
+    fallbackMode,
+    isGif,
+    isLargeSource,
+    isSvg,
+    itemFlipX,
+    itemFlipY,
+    item.kind,
+    item.rotation,
+    safeH,
+    safeW,
+    safeX,
+    safeY,
+    viewportBus,
+  ]);
 
   const videoPosterTime = item.kind === 'video' ? item.posterTime : 0;
   const videoAutoPlay = item.kind === 'video' ? item.autoPlay === true && !forcePaused : false;
@@ -258,12 +583,6 @@ export const MediaNode = memo(function MediaNode({
     onPointerDownNode(e, item);
   };
 
-  const crop = item.kind === 'image' ? (item.crop ?? { x: 0, y: 0, w: 1, h: 1 }) : { x: 0, y: 0, w: 1, h: 1 };
-  const safeX = Number.isFinite(item.x) ? item.x : 0;
-  const safeY = Number.isFinite(item.y) ? item.y : 0;
-  const safeW = Number.isFinite(item.w) ? Math.max(40, item.w) : 300;
-  const safeH = Number.isFinite(item.h) ? Math.max(40, item.h) : 200;
-
   return (
     <div
       className={`sb-node sb-media-node${selected ? ' is-selected' : ''}${item.locked ? ' is-locked' : ''}`}
@@ -275,6 +594,7 @@ export const MediaNode = memo(function MediaNode({
       onMouseDown={handleMouseDown}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
+      ref={nodeRef}
       style={{
         left: safeX,
         top: safeY,
@@ -296,29 +616,39 @@ export const MediaNode = memo(function MediaNode({
           ) : !displayedSrc ? (
             <div className="sb-media-loading" />
           ) : (
-            <img
-              alt={fileLabel.name}
-              className="sb-media-img"
-              crossOrigin="anonymous"
-              decoding="async"
-              draggable={false}
-              onLoad={(e) => {
-                const el = e.currentTarget;
-                registerImageEl(item.id, el);
-              }}
-              ref={(el) => {
-                imgRef.current = el;
-                registerImageEl(item.id, el);
-              }}
-              src={staticGifSrc || displayedSrc}
-              style={{
-                width: `${100 / Math.max(0.05, crop.w)}%`,
-                height: `${100 / Math.max(0.05, crop.h)}%`,
-                left: `${(-crop.x / Math.max(0.05, crop.w)) * 100}%`,
-                top: `${(-crop.y / Math.max(0.05, crop.h)) * 100}%`,
-                transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`,
-              }}
-            />
+            <>
+              <img
+                alt={fileLabel.name}
+                className="sb-media-img"
+                crossOrigin="anonymous"
+                decoding="async"
+                draggable={false}
+                onLoad={(e) => {
+                  const el = e.currentTarget;
+                  registerImageEl(item.id, el);
+                }}
+                ref={(el) => {
+                  imgRef.current = el;
+                  registerImageEl(item.id, el);
+                }}
+                src={staticGifSrc || displayedSrc}
+                style={{
+                  width: `${100 / Math.max(0.05, crop.w)}%`,
+                  height: `${100 / Math.max(0.05, crop.h)}%`,
+                  left: `${(-crop.x / Math.max(0.05, crop.w)) * 100}%`,
+                  top: `${(-crop.y / Math.max(0.05, crop.h)) * 100}%`,
+                  transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`,
+                }}
+              />
+              {!isGif && !isSvg ? (
+                <canvas
+                  aria-hidden="true"
+                  className="sb-media-detail-canvas"
+                  ref={detailCanvasRef}
+                  style={{ display: 'none' }}
+                />
+              ) : null}
+            </>
           )
         ) : (
           <>

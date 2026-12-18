@@ -233,7 +233,8 @@ select optgroup {
 }
 
 .sb-zoom-btn {
-  min-width: 48px;
+  min-width: 54px;
+  justify-content: center;
   font-variant-numeric: tabular-nums;
 }
 
@@ -539,6 +540,25 @@ select optgroup {
   left: 0;
   top: 0;
   transform-origin: 0 0;
+  will-change: transform;
+}
+
+.sb-world.is-high-zoom .sb-media-node,
+.sb-world.is-high-zoom .sb-sticky-node,
+.sb-world.is-high-zoom .sb-swatch-node,
+.sb-world.is-high-zoom .sb-audio-node {
+  box-shadow: none;
+}
+
+.sb-world.is-high-zoom .sb-media-node:not(.is-selected) {
+  outline: calc(1px / var(--sb-zoom, 1)) solid var(--sb-hairline);
+}
+
+.sb-world.is-high-zoom .sb-embedded-chip,
+.sb-world.is-high-zoom .sb-video-controls,
+.sb-world.is-high-zoom .sb-video-center-play,
+.sb-world.is-high-zoom .sb-swatch-node {
+  backdrop-filter: none;
 }
 
 .sb-vector-layer {
@@ -596,6 +616,13 @@ select optgroup {
   display: block;
   object-fit: cover;
   pointer-events: none;
+}
+
+.sb-media-detail-canvas {
+  position: absolute;
+  display: block;
+  pointer-events: none;
+  user-select: none;
 }
 
 .sb-media-video {

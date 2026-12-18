@@ -10,7 +10,12 @@ export interface WorldBounds {
 }
 
 export const MIN_ZOOM = 0.05;
-export const MAX_ZOOM = 8;
+/**
+ * 64× (6400%) zoom ceiling: a 10000×8000+ reference image placed at default
+ * 300px board width reaches 1:1 native pixels around ~3333% (33.3×) and ~200%
+ * pixel-level inspection at 6400% (64×).
+ */
+export const MAX_ZOOM = 64;
 
 export function clampZoom(zoom: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));

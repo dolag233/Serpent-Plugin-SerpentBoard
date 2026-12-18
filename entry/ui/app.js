@@ -14573,11 +14573,11 @@
   });
 
   // src/ui/main.tsx
-  var import_react16 = __toESM(require_react());
+  var import_react17 = __toESM(require_react());
   var import_client = __toESM(require_client());
 
   // src/ui/App.tsx
-  var import_react15 = __toESM(require_react());
+  var import_react16 = __toESM(require_react());
 
   // src/ui/bridge.ts
   function parseIdentityFromUrl() {
@@ -14966,7 +14966,7 @@
 
   // src/ui/canvas/viewport.ts
   var MIN_ZOOM = 0.05;
-  var MAX_ZOOM = 8;
+  var MAX_ZOOM = 64;
   function clampZoom(zoom) {
     return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
   }
@@ -16483,6 +16483,653 @@
     }
   }
 
+  // src/ui/canvas/large-image-cache.ts
+  var BOARD_MID_MIP_MAX_EDGE = 2048;
+  var BOARD_DETAIL_TILE_EDGE = 2048;
+  var BOARD_DETAIL_TILE_SKIRT = 2;
+  var MAX_DETAIL_CANVAS_EDGE = 2560;
+  var DETAIL_SLICE_SCREEN_CUSHION_PX = 256;
+  var MAX_CACHED_PYRAMID_BYTES = 512 * 1024 * 1024;
+  var MAX_CACHED_ENTRIES = 64;
+  var BoardViewportBus = class {
+    snapshot = {
+      viewport: { x: 0, y: 0, zoom: 1 },
+      stageWidth: 960,
+      stageHeight: 640
+    };
+    listeners = /* @__PURE__ */ new Set();
+    getSnapshot() {
+      return this.snapshot;
+    }
+    emit(next) {
+      const prev = this.snapshot;
+      if (prev.viewport.x === next.viewport.x && prev.viewport.y === next.viewport.y && prev.viewport.zoom === next.viewport.zoom && prev.stageWidth === next.stageWidth && prev.stageHeight === next.stageHeight) {
+        return;
+      }
+      this.snapshot = next;
+      for (const listener of this.listeners) {
+        listener(next);
+      }
+    }
+    subscribe(listener) {
+      this.listeners.add(listener);
+      return () => {
+        this.listeners.delete(listener);
+      };
+    }
+  };
+  function computeCardViewportSlice(input) {
+    const { cardX, cardY, cardW, cardH, rotationDeg, viewport, stageWidth, stageHeight } = input;
+    const zoom = viewport.zoom;
+    if (cardW <= 0 || cardH <= 0 || stageWidth <= 0 || stageHeight <= 0 || !(zoom > 0)) {
+      return null;
+    }
+    const cushion = input.cushionScreenPx ?? DETAIL_SLICE_SCREEN_CUSHION_PX;
+    const sx0 = -cushion;
+    const sy0 = -cushion;
+    const sx1 = stageWidth + cushion;
+    const sy1 = stageHeight + cushion;
+    const cx = cardX + cardW / 2;
+    const cy = cardY + cardH / 2;
+    const rad = -rotationDeg * Math.PI / 180;
+    const cos = rotationDeg ? Math.cos(rad) : 1;
+    const sin = rotationDeg ? Math.sin(rad) : 0;
+    const screenCorners = [
+      [sx0, sy0],
+      [sx1, sy0],
+      [sx0, sy1],
+      [sx1, sy1]
+    ];
+    let minLX = Infinity;
+    let minLY = Infinity;
+    let maxLX = -Infinity;
+    let maxLY = -Infinity;
+    for (const [sx, sy] of screenCorners) {
+      const wx = (sx - viewport.x) / zoom;
+      const wy = (sy - viewport.y) / zoom;
+      const dx = wx - cx;
+      const dy = wy - cy;
+      const lx = cardW / 2 + dx * cos - dy * sin;
+      const ly = cardH / 2 + dx * sin + dy * cos;
+      if (lx < minLX) minLX = lx;
+      if (ly < minLY) minLY = ly;
+      if (lx > maxLX) maxLX = lx;
+      if (ly > maxLY) maxLY = ly;
+    }
+    const x0 = Math.max(0, minLX);
+    const y0 = Math.max(0, minLY);
+    const x1 = Math.min(cardW, maxLX);
+    const y1 = Math.min(cardH, maxLY);
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (w <= 0.01 || h <= 0.01) {
+      return null;
+    }
+    return {
+      x: x0,
+      y: y0,
+      w,
+      h,
+      zoom,
+      viewportX: viewport.x,
+      viewportY: viewport.y,
+      stageWidth,
+      stageHeight
+    };
+  }
+  function isSliceStillCoveringViewport(rendered, live, card) {
+    const liveZoom = live.viewport.zoom;
+    if (!(liveZoom > 0) || !(rendered.zoom > 0)) return false;
+    const zoomRatio = liveZoom / rendered.zoom;
+    if (zoomRatio > 1.35 || zoomRatio < 1 / 1.35) {
+      return false;
+    }
+    const required = computeCardViewportSlice({
+      ...card,
+      viewport: live.viewport,
+      stageWidth: live.stageWidth,
+      stageHeight: live.stageHeight,
+      cushionScreenPx: 32
+    });
+    if (!required) return true;
+    const eps = 0.25 / Math.max(1, liveZoom);
+    return required.x >= rendered.x - eps && required.y >= rendered.y - eps && required.x + required.w <= rendered.x + rendered.w + eps && required.y + required.h <= rendered.y + rendered.h + eps;
+  }
+  function computeCoverCropMapping(input) {
+    const cw = Math.max(0.05, input.crop.w);
+    const ch = Math.max(0.05, input.crop.h);
+    const imgBoxW = input.cardW / cw;
+    const imgBoxH = input.cardH / ch;
+    const imgBoxLeft = -input.crop.x / cw * input.cardW;
+    const imgBoxTop = -input.crop.y / ch * input.cardH;
+    const coverScale = Math.max(
+      imgBoxW / Math.max(1, input.naturalW),
+      imgBoxH / Math.max(1, input.naturalH)
+    );
+    const visSrcW = imgBoxW / coverScale;
+    const visSrcH = imgBoxH / coverScale;
+    const srcOffsetX = (input.naturalW - visSrcW) / 2;
+    const srcOffsetY = (input.naturalH - visSrcH) / 2;
+    return {
+      imgBoxLeft,
+      imgBoxTop,
+      imgBoxW,
+      imgBoxH,
+      coverScale,
+      srcOffsetX,
+      srcOffsetY
+    };
+  }
+  function sourcePointToCardLocal(sx, sy, mapping, flipX, flipY) {
+    const ubx = (sx - mapping.srcOffsetX) * mapping.coverScale;
+    const uby = (sy - mapping.srcOffsetY) * mapping.coverScale;
+    return {
+      lx: flipX ? mapping.imgBoxLeft + mapping.imgBoxW - ubx : mapping.imgBoxLeft + ubx,
+      ly: flipY ? mapping.imgBoxTop + mapping.imgBoxH - uby : mapping.imgBoxTop + uby
+    };
+  }
+  function isEligibleForLargeImagePyramid(input) {
+    if (input.isGif) return false;
+    if (/\.svg$/iu.test(input.fileName.trim())) return false;
+    const cleanSrc = input.src.split(/[?#]/u, 1)[0] ?? "";
+    if (/\.svg$/iu.test(cleanSrc) || /^data:image\/svg\+xml/iu.test(input.src)) {
+      return false;
+    }
+    return input.naturalWidth > BOARD_MID_MIP_MAX_EDGE || input.naturalHeight > BOARD_MID_MIP_MAX_EDGE;
+  }
+  function decodeHtmlImage(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.decoding = "async";
+      img.onload = () => {
+        if (typeof img.decode === "function") {
+          img.decode().then(() => resolve(img), () => {
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) resolve(img);
+            else reject(new Error("Image decode failed"));
+          });
+        } else {
+          resolve(img);
+        }
+      };
+      img.onerror = () => reject(new Error("Image load failed"));
+      img.src = url;
+    });
+  }
+  function canvasToBlobWithFallback(canvas) {
+    return new Promise((resolve) => {
+      canvas.toBlob(
+        (webpBlob) => {
+          if (webpBlob && webpBlob.size > 0) {
+            resolve(webpBlob);
+            return;
+          }
+          canvas.toBlob((pngBlob) => resolve(pngBlob), "image/png");
+        },
+        "image/webp",
+        0.92
+      );
+    });
+  }
+  async function buildMidMipBlobUrl(source, nw, nh, maxEdge = BOARD_MID_MIP_MAX_EDGE) {
+    if (nw <= 0 || nh <= 0) return null;
+    const scale = Math.min(1, maxEdge / Math.max(nw, nh));
+    const targetW = Math.max(1, Math.round(nw * scale));
+    const targetH = Math.max(1, Math.round(nh * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(source, 0, 0, targetW, targetH);
+    const blob = await canvasToBlobWithFallback(canvas);
+    canvas.width = 1;
+    canvas.height = 1;
+    if (!blob) return null;
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      const warm = await decodeHtmlImage(blobUrl);
+      warm.src = "";
+    } catch {
+      URL.revokeObjectURL(blobUrl);
+      return null;
+    }
+    return blobUrl;
+  }
+  async function sliceDecodedSourceIntoTiles(decodedSource, nw, nh, shouldAbort) {
+    if (typeof createImageBitmap !== "function" || nw <= 0 || nh <= 0) return null;
+    const step = BOARD_DETAIL_TILE_EDGE;
+    const skirt = BOARD_DETAIL_TILE_SKIRT;
+    const specs = [];
+    for (let sy = 0; sy < nh; sy += step) {
+      const sh = Math.min(step, nh - sy);
+      const by0 = Math.max(0, sy - skirt);
+      const by1 = Math.min(nh, sy + sh + skirt);
+      for (let sx = 0; sx < nw; sx += step) {
+        const sw = Math.min(step, nw - sx);
+        const bx0 = Math.max(0, sx - skirt);
+        const bx1 = Math.min(nw, sx + sw + skirt);
+        specs.push({
+          sx,
+          sy,
+          sw,
+          sh,
+          bx: bx0,
+          by: by0,
+          bw: bx1 - bx0,
+          bh: by1 - by0
+        });
+      }
+    }
+    const tiles = [];
+    let totalBytes = 0;
+    const BATCH_SIZE = 8;
+    try {
+      for (let i = 0; i < specs.length; i += BATCH_SIZE) {
+        if (shouldAbort?.()) {
+          for (const t of tiles) t.bitmap.close();
+          return null;
+        }
+        const chunk = specs.slice(i, i + BATCH_SIZE);
+        const bitmaps = await Promise.all(
+          chunk.map((s) => createImageBitmap(decodedSource, s.bx, s.by, s.bw, s.bh))
+        );
+        for (let j = 0; j < chunk.length; j += 1) {
+          const s = chunk[j];
+          const bitmap = bitmaps[j];
+          totalBytes += s.bw * s.bh * 4;
+          tiles.push({
+            sx: s.sx,
+            sy: s.sy,
+            sw: s.sw,
+            sh: s.sh,
+            innerX: s.sx - s.bx,
+            innerY: s.sy - s.by,
+            bitmapWidth: s.bw,
+            bitmapHeight: s.bh,
+            bitmap
+          });
+        }
+      }
+    } catch {
+      for (const t of tiles) {
+        try {
+          t.bitmap.close();
+        } catch {
+        }
+      }
+      return null;
+    }
+    return {
+      naturalWidth: nw,
+      naturalHeight: nh,
+      tiles,
+      totalBytes
+    };
+  }
+  function closePyramid(pyramid) {
+    if (!pyramid) return;
+    for (const tile of pyramid.tiles) {
+      try {
+        tile.bitmap.close();
+      } catch {
+      }
+    }
+  }
+  function drawSliceFromTilePyramid(input) {
+    const { canvas, pyramid, slice, cardW, cardH, crop, flipX, flipY, zoom } = input;
+    if (slice.w <= 0 || slice.h <= 0 || !(zoom > 0) || pyramid.tiles.length === 0) {
+      return false;
+    }
+    const dpr = Math.max(1, Math.min(3, input.devicePixelRatio ?? (window.devicePixelRatio || 1)));
+    const rawW = Math.max(1, Math.round(slice.w * zoom * dpr));
+    const rawH = Math.max(1, Math.round(slice.h * zoom * dpr));
+    const downClamp = Math.min(1, MAX_DETAIL_CANVAS_EDGE / Math.max(rawW, rawH));
+    const targetW = Math.max(1, Math.round(rawW * downClamp));
+    const targetH = Math.max(1, Math.round(rawH * downClamp));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return false;
+    ctx.clearRect(0, 0, targetW, targetH);
+    const mapping = computeCoverCropMapping({
+      cardW,
+      cardH,
+      naturalW: pyramid.naturalWidth,
+      naturalH: pyramid.naturalHeight,
+      crop
+    });
+    const scaleCanvasX = targetW / slice.w;
+    const scaleCanvasY = targetH / slice.h;
+    const canvasPxPerSourcePx = mapping.coverScale * scaleCanvasX;
+    ctx.imageSmoothingEnabled = canvasPxPerSourcePx < 4;
+    if (ctx.imageSmoothingEnabled) {
+      ctx.imageSmoothingQuality = "high";
+    }
+    let drewAny = false;
+    for (const tile of pyramid.tiles) {
+      const c0 = sourcePointToCardLocal(tile.sx, tile.sy, mapping, flipX, flipY);
+      const c1 = sourcePointToCardLocal(
+        tile.sx + tile.sw,
+        tile.sy + tile.sh,
+        mapping,
+        flipX,
+        flipY
+      );
+      const px0 = (c0.lx - slice.x) * scaleCanvasX;
+      const py0 = (c0.ly - slice.y) * scaleCanvasY;
+      const px1 = (c1.lx - slice.x) * scaleCanvasX;
+      const py1 = (c1.ly - slice.y) * scaleCanvasY;
+      const minX = Math.min(px0, px1);
+      const maxX = Math.max(px0, px1);
+      const minY = Math.min(py0, py1);
+      const maxY = Math.max(py0, py1);
+      if (maxX <= 0 || minX >= targetW || maxY <= 0 || minY >= targetH) {
+        continue;
+      }
+      const dw = Math.abs(px1 - px0);
+      const dh = Math.abs(py1 - py0);
+      if (dw <= 0 || dh <= 0) continue;
+      ctx.save();
+      ctx.translate(px0, py0);
+      ctx.scale(px1 >= px0 ? 1 : -1, py1 >= py0 ? 1 : -1);
+      ctx.drawImage(
+        tile.bitmap,
+        tile.innerX,
+        tile.innerY,
+        tile.sw,
+        tile.sh,
+        0,
+        0,
+        dw,
+        dh
+      );
+      ctx.restore();
+      drewAny = true;
+    }
+    return drewAny;
+  }
+  var BoardLargeImageCacheManager = class {
+    entries = /* @__PURE__ */ new Map();
+    totalPyramidBytes = 0;
+    retain(key) {
+      const entry = this.entries.get(key);
+      if (entry) {
+        entry.refCount += 1;
+        entry.lastUsedAt = Date.now();
+      }
+    }
+    release(key) {
+      const entry = this.entries.get(key);
+      if (!entry) return;
+      entry.refCount = Math.max(0, entry.refCount - 1);
+      entry.lastUsedAt = Date.now();
+      this.evictIfNeeded();
+    }
+    getOrCreateEntry(key, sourceUrl) {
+      const existing = this.entries.get(key);
+      if (existing) {
+        if (existing.sourceUrl !== sourceUrl) {
+          if (existing.ownBlobUrl && existing.midMipUrl) {
+            URL.revokeObjectURL(existing.midMipUrl);
+          }
+          if (existing.pyramid) {
+            this.totalPyramidBytes = Math.max(0, this.totalPyramidBytes - existing.pyramid.totalBytes);
+            closePyramid(existing.pyramid);
+          }
+          existing.sourceUrl = sourceUrl;
+          existing.naturalWidth = 0;
+          existing.naturalHeight = 0;
+          existing.isLarge = false;
+          existing.midMipUrl = null;
+          existing.ownBlobUrl = false;
+          existing.midMipPromise = null;
+          existing.pyramid = null;
+          existing.pyramidPromise = null;
+        }
+        existing.lastUsedAt = Date.now();
+        return existing;
+      }
+      const created = {
+        key,
+        sourceUrl,
+        naturalWidth: 0,
+        naturalHeight: 0,
+        isLarge: false,
+        midMipUrl: null,
+        ownBlobUrl: false,
+        midMipPromise: null,
+        pyramid: null,
+        pyramidPromise: null,
+        refCount: 0,
+        lastUsedAt: Date.now()
+      };
+      this.entries.set(key, created);
+      return created;
+    }
+    async acquireMidMip(input) {
+      const entry = this.getOrCreateEntry(input.cacheKey, input.sourceUrl);
+      if (entry.midMipUrl && entry.naturalWidth > 0) {
+        if (input.eagerTiles && !entry.pyramid && !entry.pyramidPromise) {
+          void this.acquireDetailPyramid(input.cacheKey, input.sourceUrl);
+        }
+        return {
+          isLarge: entry.isLarge,
+          naturalWidth: entry.naturalWidth,
+          naturalHeight: entry.naturalHeight,
+          displayUrl: entry.midMipUrl
+        };
+      }
+      if (entry.midMipPromise) {
+        if (input.eagerTiles && !entry.pyramid && !entry.pyramidPromise) {
+          void entry.midMipPromise.then(() => {
+            if (!entry.pyramid && !entry.pyramidPromise && entry.isLarge) {
+              void this.acquireDetailPyramid(input.cacheKey, input.sourceUrl);
+            }
+          }).catch(() => void 0);
+        }
+        return entry.midMipPromise;
+      }
+      const targetUrl = input.sourceUrl;
+      const promise = (async () => {
+        const img = await decodeHtmlImage(targetUrl);
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        const large = isEligibleForLargeImagePyramid({
+          naturalWidth: nw,
+          naturalHeight: nh,
+          isGif: input.isGif,
+          fileName: input.fileName,
+          src: targetUrl
+        });
+        if (!large) {
+          img.src = "";
+          if (entry.sourceUrl === targetUrl) {
+            entry.naturalWidth = nw;
+            entry.naturalHeight = nh;
+            entry.isLarge = false;
+            entry.midMipUrl = targetUrl;
+            entry.ownBlobUrl = false;
+            entry.midMipPromise = null;
+          }
+          return {
+            isLarge: false,
+            naturalWidth: nw,
+            naturalHeight: nh,
+            displayUrl: targetUrl
+          };
+        }
+        let fullBitmap = null;
+        if (typeof createImageBitmap === "function") {
+          try {
+            fullBitmap = await createImageBitmap(img);
+          } catch {
+            fullBitmap = null;
+          }
+        }
+        const decodeSource = fullBitmap ?? img;
+        if (fullBitmap) {
+          img.src = "";
+        }
+        const mipBlobUrl = await buildMidMipBlobUrl(decodeSource, nw, nh);
+        const estimatedBytes = nw * nh * 4;
+        const shouldSliceNow = entry.sourceUrl === targetUrl && !entry.pyramid && (Boolean(input.eagerTiles) || this.totalPyramidBytes + estimatedBytes <= MAX_CACHED_PYRAMID_BYTES);
+        if (shouldSliceNow) {
+          const pyramid = await sliceDecodedSourceIntoTiles(
+            decodeSource,
+            nw,
+            nh,
+            () => entry.sourceUrl !== targetUrl
+          );
+          if (pyramid && entry.sourceUrl === targetUrl) {
+            entry.pyramid = pyramid;
+            this.totalPyramidBytes += pyramid.totalBytes;
+            this.evictPyramidsIfNeeded(entry.key);
+          } else {
+            closePyramid(pyramid);
+          }
+        }
+        if (fullBitmap) {
+          try {
+            fullBitmap.close();
+          } catch {
+          }
+        } else {
+          img.src = "";
+        }
+        if (entry.sourceUrl !== targetUrl) {
+          if (mipBlobUrl) URL.revokeObjectURL(mipBlobUrl);
+          return {
+            isLarge: true,
+            naturalWidth: nw,
+            naturalHeight: nh,
+            displayUrl: targetUrl
+          };
+        }
+        entry.naturalWidth = nw;
+        entry.naturalHeight = nh;
+        entry.isLarge = true;
+        entry.midMipUrl = mipBlobUrl ?? targetUrl;
+        entry.ownBlobUrl = Boolean(mipBlobUrl);
+        entry.midMipPromise = null;
+        this.evictIfNeeded();
+        return {
+          isLarge: true,
+          naturalWidth: nw,
+          naturalHeight: nh,
+          displayUrl: entry.midMipUrl
+        };
+      })().catch((err) => {
+        if (entry.sourceUrl === targetUrl) {
+          entry.midMipPromise = null;
+        }
+        throw err;
+      });
+      entry.midMipPromise = promise;
+      return promise;
+    }
+    getCachedDetailPyramid(cacheKey, sourceUrl) {
+      const entry = this.entries.get(cacheKey);
+      if (!entry || entry.sourceUrl !== sourceUrl || !entry.pyramid) return null;
+      entry.lastUsedAt = Date.now();
+      return entry.pyramid;
+    }
+    async acquireDetailPyramid(cacheKey, sourceUrl) {
+      const entry = this.getOrCreateEntry(cacheKey, sourceUrl);
+      if (entry.pyramid) {
+        entry.lastUsedAt = Date.now();
+        return entry.pyramid;
+      }
+      if (entry.pyramidPromise) {
+        return entry.pyramidPromise;
+      }
+      const targetUrl = sourceUrl;
+      const promise = (async () => {
+        const img = await decodeHtmlImage(targetUrl);
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        let fullBitmap = null;
+        if (typeof createImageBitmap === "function") {
+          try {
+            fullBitmap = await createImageBitmap(img);
+          } catch {
+            fullBitmap = null;
+          }
+        }
+        if (fullBitmap) {
+          img.src = "";
+        }
+        const pyramid = await sliceDecodedSourceIntoTiles(
+          fullBitmap ?? img,
+          nw,
+          nh,
+          () => entry.sourceUrl !== targetUrl
+        );
+        if (fullBitmap) {
+          try {
+            fullBitmap.close();
+          } catch {
+          }
+        } else {
+          img.src = "";
+        }
+        if (!pyramid || entry.sourceUrl !== targetUrl) {
+          closePyramid(pyramid);
+          if (entry.sourceUrl === targetUrl) entry.pyramidPromise = null;
+          return null;
+        }
+        entry.naturalWidth = pyramid.naturalWidth;
+        entry.naturalHeight = pyramid.naturalHeight;
+        entry.pyramid = pyramid;
+        entry.pyramidPromise = null;
+        entry.lastUsedAt = Date.now();
+        this.totalPyramidBytes += pyramid.totalBytes;
+        this.evictPyramidsIfNeeded(entry.key);
+        return pyramid;
+      })().catch(() => {
+        if (entry.sourceUrl === targetUrl) {
+          entry.pyramidPromise = null;
+        }
+        return null;
+      });
+      entry.pyramidPromise = promise;
+      return promise;
+    }
+    evictPyramidsIfNeeded(protectedKey) {
+      if (this.totalPyramidBytes <= MAX_CACHED_PYRAMID_BYTES) return;
+      const candidates = [...this.entries.values()].filter((e) => e.pyramid !== null && e.key !== protectedKey).sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+      for (const candidate of candidates) {
+        if (this.totalPyramidBytes <= MAX_CACHED_PYRAMID_BYTES) break;
+        if (candidate.pyramid) {
+          this.totalPyramidBytes = Math.max(0, this.totalPyramidBytes - candidate.pyramid.totalBytes);
+          closePyramid(candidate.pyramid);
+          candidate.pyramid = null;
+        }
+      }
+    }
+    evictIfNeeded() {
+      this.evictPyramidsIfNeeded();
+      if (this.entries.size <= MAX_CACHED_ENTRIES) return;
+      const unreferenced = [...this.entries.values()].filter((e) => e.refCount <= 0 && !e.midMipPromise && !e.pyramidPromise).sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+      for (const entry of unreferenced) {
+        if (this.entries.size <= MAX_CACHED_ENTRIES) break;
+        if (entry.ownBlobUrl && entry.midMipUrl) {
+          URL.revokeObjectURL(entry.midMipUrl);
+        }
+        if (entry.pyramid) {
+          this.totalPyramidBytes = Math.max(0, this.totalPyramidBytes - entry.pyramid.totalBytes);
+          closePyramid(entry.pyramid);
+        }
+        this.entries.delete(entry.key);
+      }
+    }
+  };
+  var boardLargeImageCache = new BoardLargeImageCacheManager();
+
   // src/ui/components/AnnotationNodes.tsx
   var import_react = __toESM(require_react());
 
@@ -17215,7 +17862,7 @@
       }
     );
   }
-  function AnnotationNodes({
+  var AnnotationNodes = (0, import_react.memo)(function AnnotationNodes2({
     items,
     allItems = items,
     selectedIds,
@@ -17570,7 +18217,7 @@
         item.id
       );
     }) });
-  }
+  });
 
   // src/ui/components/AssetMetaBar.tsx
   var import_react2 = __toESM(require_react());
@@ -19878,6 +20525,7 @@
     isCropping,
     linkedAsset,
     locale,
+    viewportBus,
     onPointerDownNode,
     onDoubleClickNode,
     onUpdateItem,
@@ -19889,12 +20537,20 @@
     resumeAfterGlobalPause = false,
     onGlobalResumeConsumed
   }) {
+    const nodeRef = (0, import_react11.useRef)(null);
     const imgRef = (0, import_react11.useRef)(null);
+    const detailCanvasRef = (0, import_react11.useRef)(null);
     const videoRef = (0, import_react11.useRef)(null);
     const resumedAfterGlobalPauseRef = (0, import_react11.useRef)(false);
+    const retainedCacheKeyRef = (0, import_react11.useRef)(null);
+    const activeFullSourceRef = (0, import_react11.useRef)(null);
+    const renderedSliceRef = (0, import_react11.useRef)(null);
+    const settleTimerRef = (0, import_react11.useRef)(null);
     const [hovered, setHovered] = (0, import_react11.useState)(false);
     const [playing, setPlaying] = (0, import_react11.useState)(false);
     const [displayedSrc, setDisplayedSrc] = (0, import_react11.useState)("");
+    const [isLargeSource, setIsLargeSource] = (0, import_react11.useState)(false);
+    const [activeSourceReadyNonce, setActiveSourceReadyNonce] = (0, import_react11.useState)(0);
     const [staticGifSrc, setStaticGifSrc] = (0, import_react11.useState)("");
     const [fallbackMode, setFallbackMode] = (0, import_react11.useState)(false);
     const [currentTime, setCurrentTime] = (0, import_react11.useState)(item.kind === "video" ? item.posterTime : 0);
@@ -19904,52 +20560,6 @@
     const assetKey = item.source.kind === "asset" ? `asset:${item.source.assetId}` : `emb:${item.source.attachmentId}`;
     const displayedSrcRef = (0, import_react11.useRef)(displayedSrc);
     displayedSrcRef.current = displayedSrc;
-    (0, import_react11.useEffect)(() => {
-      setDisplayedSrc("");
-      setStaticGifSrc("");
-      setFallbackMode(false);
-      resumedAfterGlobalPauseRef.current = false;
-    }, [assetKey]);
-    (0, import_react11.useEffect)(() => {
-      if (item.kind !== "image") return;
-      if (!src) {
-        if (!displayedSrcRef.current) setFallbackMode(true);
-        return;
-      }
-      if (src === displayedSrcRef.current) return;
-      let cancelled = false;
-      const thumbnailUrl = item.source.kind === "asset" ? hostBridge.buildLibraryMediaUrl("thumbnail", item.source.assetId) : "";
-      const loadUrl = (url, isRetry) => {
-        const loader = new Image();
-        loader.crossOrigin = "anonymous";
-        loader.onload = () => {
-          if (cancelled) return;
-          setDisplayedSrc(url);
-          setFallbackMode(false);
-          if (!item.naturalWidth && loader.naturalWidth > 0) {
-            onUpdateItem(item.id, {
-              naturalWidth: loader.naturalWidth,
-              naturalHeight: loader.naturalHeight
-            }, false);
-          }
-        };
-        loader.onerror = () => {
-          if (cancelled) return;
-          if (!isRetry && thumbnailUrl && url !== thumbnailUrl) {
-            loadUrl(thumbnailUrl, true);
-            return;
-          }
-          if (!displayedSrcRef.current) {
-            setFallbackMode(true);
-          }
-        };
-        loader.src = url;
-      };
-      loadUrl(src, false);
-      return () => {
-        cancelled = true;
-      };
-    }, [assetKey, item.id, item.kind, item.naturalWidth, item.source, onUpdateItem, src]);
     const isEmbedded = item.source.kind === "embedded";
     const isMissing = item.source.kind === "asset" && (!linkedAsset || Boolean(linkedAsset.deletedAt) || linkedAsset.availability === "missing");
     const isNonVisualFile = Boolean(
@@ -19959,6 +20569,156 @@
       (linkedAsset?.displayName || linkedAsset?.relativeFilePath || "").toLowerCase().endsWith(".gif")
     ));
     const gifAutoPlay = item.kind === "image" ? item.autoPlay !== false && !forcePaused : false;
+    const fileLabel = (0, import_react11.useMemo)(() => {
+      const name = item.source.kind === "embedded" ? item.source.fileName : linkedAsset?.displayName ?? item.source.assetId;
+      const dot = name.lastIndexOf(".");
+      const ext = dot > 0 ? name.slice(dot + 1).toUpperCase() : "";
+      return { name, ext };
+    }, [item.source, linkedAsset?.displayName]);
+    const isSvg = (0, import_react11.useMemo)(() => {
+      if (/\.svg$/iu.test(fileLabel.name.trim())) return true;
+      const cleanSrc = src.split(/[?#]/u, 1)[0] ?? "";
+      return /\.svg$/iu.test(cleanSrc) || /^data:image\/svg\+xml/iu.test(src);
+    }, [fileLabel.name, src]);
+    const crop = item.kind === "image" ? item.crop ?? { x: 0, y: 0, w: 1, h: 1 } : { x: 0, y: 0, w: 1, h: 1 };
+    const itemFlipX = item.kind === "image" ? Boolean(item.flipX) : false;
+    const itemFlipY = item.kind === "image" ? Boolean(item.flipY) : false;
+    const safeX = Number.isFinite(item.x) ? item.x : 0;
+    const safeY = Number.isFinite(item.y) ? item.y : 0;
+    const safeW = Number.isFinite(item.w) ? Math.max(40, item.w) : 300;
+    const safeH = Number.isFinite(item.h) ? Math.max(40, item.h) : 200;
+    const releaseRetainedCacheKey = (0, import_react11.useCallback)(() => {
+      if (retainedCacheKeyRef.current) {
+        boardLargeImageCache.release(retainedCacheKeyRef.current);
+        retainedCacheKeyRef.current = null;
+      }
+    }, []);
+    (0, import_react11.useEffect)(() => {
+      return () => {
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+        releaseRetainedCacheKey();
+      };
+    }, [releaseRetainedCacheKey]);
+    (0, import_react11.useEffect)(() => {
+      setDisplayedSrc("");
+      setIsLargeSource(false);
+      setStaticGifSrc("");
+      setFallbackMode(false);
+      activeFullSourceRef.current = null;
+      renderedSliceRef.current = null;
+      resumedAfterGlobalPauseRef.current = false;
+    }, [assetKey]);
+    (0, import_react11.useEffect)(() => {
+      if (item.kind !== "image") return;
+      if (!src) {
+        if (!displayedSrcRef.current) setFallbackMode(true);
+        return;
+      }
+      let cancelled = false;
+      const thumbnailUrl = item.source.kind === "asset" ? hostBridge.buildLibraryMediaUrl("thumbnail", item.source.assetId) : "";
+      if (isGif || isSvg) {
+        if (src === displayedSrcRef.current) return;
+        const loadDirect = (url, isRetry) => {
+          const loader = new Image();
+          loader.crossOrigin = "anonymous";
+          loader.onload = () => {
+            if (cancelled) return;
+            releaseRetainedCacheKey();
+            activeFullSourceRef.current = null;
+            setIsLargeSource(false);
+            setDisplayedSrc(url);
+            setFallbackMode(false);
+            if (!item.naturalWidth && loader.naturalWidth > 0) {
+              onUpdateItem(item.id, {
+                naturalWidth: loader.naturalWidth,
+                naturalHeight: loader.naturalHeight
+              }, false);
+            }
+          };
+          loader.onerror = () => {
+            if (cancelled) return;
+            if (!isRetry && thumbnailUrl && url !== thumbnailUrl) {
+              loadDirect(thumbnailUrl, true);
+              return;
+            }
+            if (!displayedSrcRef.current) setFallbackMode(true);
+          };
+          loader.src = url;
+        };
+        loadDirect(src, false);
+        return () => {
+          cancelled = true;
+        };
+      }
+      const cw = Math.max(0.05, crop.w);
+      const ch = Math.max(0.05, crop.h);
+      const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+      const snap = viewportBus.getSnapshot();
+      const currentScreenEdge = Math.max(safeW / cw, safeH / ch) * snap.viewport.zoom * dpr;
+      const eagerTiles = currentScreenEdge > 1200;
+      const loadThroughCache = (url, isRetry) => {
+        const cacheKey = `${assetKey}:${url}`;
+        boardLargeImageCache.acquireMidMip({
+          cacheKey,
+          sourceUrl: url,
+          isGif: false,
+          fileName: fileLabel.name,
+          eagerTiles
+        }).then((res) => {
+          if (cancelled) return;
+          if (retainedCacheKeyRef.current !== cacheKey) {
+            releaseRetainedCacheKey();
+            boardLargeImageCache.retain(cacheKey);
+            retainedCacheKeyRef.current = cacheKey;
+          }
+          activeFullSourceRef.current = { cacheKey, url };
+          setIsLargeSource(res.isLarge);
+          setDisplayedSrc(res.displayUrl);
+          setFallbackMode(false);
+          setActiveSourceReadyNonce((n) => n + 1);
+          const isFullSourceUrl = !thumbnailUrl || url !== thumbnailUrl;
+          if (res.naturalWidth > 0 && res.naturalHeight > 0 && (!item.naturalWidth || isFullSourceUrl && (item.naturalWidth !== res.naturalWidth || item.naturalHeight !== res.naturalHeight))) {
+            onUpdateItem(item.id, {
+              naturalWidth: res.naturalWidth,
+              naturalHeight: res.naturalHeight
+            }, false);
+          }
+        }).catch(() => {
+          if (cancelled) return;
+          if (!isRetry && thumbnailUrl && url !== thumbnailUrl) {
+            loadThroughCache(thumbnailUrl, true);
+            return;
+          }
+          if (!displayedSrcRef.current) {
+            setFallbackMode(true);
+          }
+        });
+      };
+      loadThroughCache(src, false);
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      assetKey,
+      crop.h,
+      crop.w,
+      fileLabel.name,
+      isGif,
+      isSvg,
+      item.id,
+      item.kind,
+      item.naturalWidth,
+      item.source,
+      onUpdateItem,
+      releaseRetainedCacheKey,
+      safeH,
+      safeW,
+      src,
+      viewportBus
+    ]);
     (0, import_react11.useEffect)(() => {
       if (!isGif || !isEmbedded || gifAutoPlay || !displayedSrc) {
         setStaticGifSrc("");
@@ -19986,12 +20746,169 @@
         cancelled = true;
       };
     }, [displayedSrc, gifAutoPlay, isEmbedded, isGif]);
-    const fileLabel = (0, import_react11.useMemo)(() => {
-      const name = item.source.kind === "embedded" ? item.source.fileName : linkedAsset?.displayName ?? item.source.assetId;
-      const dot = name.lastIndexOf(".");
-      const ext = dot > 0 ? name.slice(dot + 1).toUpperCase() : "";
-      return { name, ext };
-    }, [item.source, linkedAsset?.displayName]);
+    (0, import_react11.useEffect)(() => {
+      if (item.kind !== "image" || isGif || isSvg || fallbackMode || !displayedSrc) {
+        return;
+      }
+      const activeSource = activeFullSourceRef.current;
+      if (!activeSource) return;
+      let disposed = false;
+      const cw = Math.max(0.05, crop.w);
+      const ch = Math.max(0.05, crop.h);
+      const rotationDeg = item.rotation || 0;
+      const flipX = itemFlipX;
+      const flipY = itemFlipY;
+      const deactivateDetailCanvas = () => {
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+        renderedSliceRef.current = null;
+        const canvas = detailCanvasRef.current;
+        if (canvas && canvas.style.display !== "none") {
+          canvas.style.display = "none";
+          canvas.width = 1;
+          canvas.height = 1;
+        }
+        if (imgRef.current && imgRef.current.style.visibility === "hidden") {
+          imgRef.current.style.visibility = "";
+        }
+        if (nodeRef.current?.dataset.detailCanvas) {
+          delete nodeRef.current.dataset.detailCanvas;
+        }
+      };
+      const paintDetailSlice = (snap, pyramid) => {
+        if (disposed) return;
+        const canvas = detailCanvasRef.current;
+        if (!canvas) return;
+        const slice = computeCardViewportSlice({
+          cardX: safeX,
+          cardY: safeY,
+          cardW: safeW,
+          cardH: safeH,
+          rotationDeg,
+          viewport: snap.viewport,
+          stageWidth: snap.stageWidth,
+          stageHeight: snap.stageHeight
+        });
+        if (!slice) {
+          renderedSliceRef.current = null;
+          canvas.style.display = "none";
+          canvas.width = 1;
+          canvas.height = 1;
+          if (imgRef.current) {
+            imgRef.current.style.visibility = "hidden";
+          }
+          return;
+        }
+        canvas.style.display = "block";
+        canvas.style.left = `${slice.x}px`;
+        canvas.style.top = `${slice.y}px`;
+        canvas.style.width = `${slice.w}px`;
+        canvas.style.height = `${slice.h}px`;
+        const ok = drawSliceFromTilePyramid({
+          canvas,
+          pyramid,
+          slice,
+          cardW: safeW,
+          cardH: safeH,
+          crop,
+          flipX,
+          flipY,
+          zoom: snap.viewport.zoom
+        });
+        if (ok) {
+          renderedSliceRef.current = slice;
+          if (imgRef.current) {
+            imgRef.current.style.visibility = "hidden";
+          }
+          if (nodeRef.current) {
+            nodeRef.current.dataset.detailCanvas = "active";
+          }
+        } else {
+          deactivateDetailCanvas();
+        }
+      };
+      const evaluateViewport = (snap, forcePaint = false) => {
+        if (disposed) return;
+        const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+        const fullBoxScreenEdge = Math.max(safeW / cw, safeH / ch) * snap.viewport.zoom * dpr;
+        if (isLargeSource && fullBoxScreenEdge > 1200 && fullBoxScreenEdge <= BOARD_MID_MIP_MAX_EDGE) {
+          if (!boardLargeImageCache.getCachedDetailPyramid(activeSource.cacheKey, activeSource.url)) {
+            void boardLargeImageCache.acquireDetailPyramid(activeSource.cacheKey, activeSource.url);
+          }
+        }
+        const threshold = isLargeSource ? BOARD_MID_MIP_MAX_EDGE : 2560;
+        if (fullBoxScreenEdge <= threshold) {
+          deactivateDetailCanvas();
+          return;
+        }
+        const cachedPyramid = boardLargeImageCache.getCachedDetailPyramid(
+          activeSource.cacheKey,
+          activeSource.url
+        );
+        if (!cachedPyramid) {
+          void boardLargeImageCache.acquireDetailPyramid(activeSource.cacheKey, activeSource.url).then((pyr) => {
+            if (!disposed && pyr) {
+              evaluateViewport(viewportBus.getSnapshot(), true);
+            }
+          });
+          return;
+        }
+        const prevSlice = renderedSliceRef.current;
+        if (!forcePaint && prevSlice && isSliceStillCoveringViewport(prevSlice, snap, {
+          cardX: safeX,
+          cardY: safeY,
+          cardW: safeW,
+          cardH: safeH,
+          rotationDeg
+        })) {
+          const zoomDrift = Math.abs(snap.viewport.zoom - prevSlice.zoom) / Math.max(0.01, prevSlice.zoom);
+          if (zoomDrift > 0.02) {
+            if (settleTimerRef.current !== null) {
+              window.clearTimeout(settleTimerRef.current);
+            }
+            settleTimerRef.current = window.setTimeout(() => {
+              settleTimerRef.current = null;
+              if (!disposed) {
+                evaluateViewport(viewportBus.getSnapshot(), true);
+              }
+            }, 80);
+          }
+          return;
+        }
+        if (settleTimerRef.current !== null) {
+          window.clearTimeout(settleTimerRef.current);
+          settleTimerRef.current = null;
+        }
+        paintDetailSlice(snap, cachedPyramid);
+      };
+      renderedSliceRef.current = null;
+      evaluateViewport(viewportBus.getSnapshot(), true);
+      const unsub = viewportBus.subscribe((snap) => evaluateViewport(snap, false));
+      return () => {
+        disposed = true;
+        unsub();
+        deactivateDetailCanvas();
+      };
+    }, [
+      activeSourceReadyNonce,
+      crop,
+      displayedSrc,
+      fallbackMode,
+      isGif,
+      isLargeSource,
+      isSvg,
+      itemFlipX,
+      itemFlipY,
+      item.kind,
+      item.rotation,
+      safeH,
+      safeW,
+      safeX,
+      safeY,
+      viewportBus
+    ]);
     const videoPosterTime = item.kind === "video" ? item.posterTime : 0;
     const videoAutoPlay = item.kind === "video" ? item.autoPlay === true && !forcePaused : false;
     const videoPlaybackRate = item.kind === "video" ? item.playbackRate : 1;
@@ -20053,11 +20970,6 @@
     const handleMouseDown = (e) => {
       onPointerDownNode(e, item);
     };
-    const crop = item.kind === "image" ? item.crop ?? { x: 0, y: 0, w: 1, h: 1 } : { x: 0, y: 0, w: 1, h: 1 };
-    const safeX = Number.isFinite(item.x) ? item.x : 0;
-    const safeY = Number.isFinite(item.y) ? item.y : 0;
-    const safeW = Number.isFinite(item.w) ? Math.max(40, item.w) : 300;
-    const safeH = Number.isFinite(item.h) ? Math.max(40, item.h) : 200;
     return /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(
       "div",
       {
@@ -20070,6 +20982,7 @@
         onMouseDown: handleMouseDown,
         onMouseEnter: () => setHovered(true),
         onMouseLeave: () => setHovered(false),
+        ref: nodeRef,
         style: {
           left: safeX,
           top: safeY,
@@ -20084,32 +20997,43 @@
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(SbIcon, { name: isNonVisualFile ? "file" : "image-fallback", size: 24 }),
             fileLabel.ext && /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { className: "sb-media-ext-pill", children: fileLabel.ext }),
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("span", { title: fileLabel.name, children: fileLabel.name })
-          ] }) : !displayedSrc ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("div", { className: "sb-media-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
-            "img",
-            {
-              alt: fileLabel.name,
-              className: "sb-media-img",
-              crossOrigin: "anonymous",
-              decoding: "async",
-              draggable: false,
-              onLoad: (e) => {
-                const el = e.currentTarget;
-                registerImageEl(item.id, el);
-              },
-              ref: (el) => {
-                imgRef.current = el;
-                registerImageEl(item.id, el);
-              },
-              src: staticGifSrc || displayedSrc,
-              style: {
-                width: `${100 / Math.max(0.05, crop.w)}%`,
-                height: `${100 / Math.max(0.05, crop.h)}%`,
-                left: `${-crop.x / Math.max(0.05, crop.w) * 100}%`,
-                top: `${-crop.y / Math.max(0.05, crop.h) * 100}%`,
-                transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`
+          ] }) : !displayedSrc ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)("div", { className: "sb-media-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+              "img",
+              {
+                alt: fileLabel.name,
+                className: "sb-media-img",
+                crossOrigin: "anonymous",
+                decoding: "async",
+                draggable: false,
+                onLoad: (e) => {
+                  const el = e.currentTarget;
+                  registerImageEl(item.id, el);
+                },
+                ref: (el) => {
+                  imgRef.current = el;
+                  registerImageEl(item.id, el);
+                },
+                src: staticGifSrc || displayedSrc,
+                style: {
+                  width: `${100 / Math.max(0.05, crop.w)}%`,
+                  height: `${100 / Math.max(0.05, crop.h)}%`,
+                  left: `${-crop.x / Math.max(0.05, crop.w) * 100}%`,
+                  top: `${-crop.y / Math.max(0.05, crop.h) * 100}%`,
+                  transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`
+                }
               }
-            }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
+            ),
+            !isGif && !isSvg ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
+              "canvas",
+              {
+                "aria-hidden": "true",
+                className: "sb-media-detail-canvas",
+                ref: detailCanvasRef,
+                style: { display: "none" }
+              }
+            ) : null
+          ] }) : /* @__PURE__ */ (0, import_jsx_runtime14.jsxs)(import_jsx_runtime14.Fragment, { children: [
             /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(
               "video",
               {
@@ -20306,7 +21230,7 @@
   // src/ui/components/Minimap.tsx
   var import_react13 = __toESM(require_react());
   var import_jsx_runtime16 = __toESM(require_jsx_runtime());
-  function Minimap({
+  var Minimap = (0, import_react13.memo)(function Minimap2({
     items,
     viewport,
     canvasWidth,
@@ -20445,7 +21369,7 @@
         ]
       }
     );
-  }
+  });
 
   // src/ui/components/PropertyBar.tsx
   var import_react14 = __toESM(require_react());
@@ -21593,6 +22517,7 @@
   }
 
   // src/ui/components/VectorLayer.tsx
+  var import_react15 = __toESM(require_react());
   var import_jsx_runtime19 = __toESM(require_jsx_runtime());
   function strokeToPath(points, linear) {
     if (points.length === 0) return "";
@@ -21683,7 +22608,7 @@
     const startHead = item.startHead ?? (item.shape === "double-arrow" ? "arrow" : "none");
     return { startHead, endHead };
   }
-  function VectorLayer({
+  var VectorLayer = (0, import_react15.memo)(function VectorLayer2({
     allItems,
     selectedIds,
     zoom,
@@ -22093,7 +23018,7 @@
         }
       )
     ] });
-  }
+  });
 
   // src/ui/App.tsx
   var import_jsx_runtime20 = __toESM(require_jsx_runtime());
@@ -22241,40 +23166,50 @@
         return reason;
     }
   }
+  function computeScaledGridSize(zoom) {
+    let gridWorldStep = 24;
+    while (gridWorldStep * zoom < 14 && gridWorldStep < 1536) {
+      gridWorldStep *= 2;
+    }
+    while (gridWorldStep * zoom > 56 && gridWorldStep > 0.1875) {
+      gridWorldStep /= 2;
+    }
+    return gridWorldStep * zoom;
+  }
   function App() {
-    const [mountInfo, setMountInfo] = (0, import_react15.useState)(null);
-    const [locale, setLocale] = (0, import_react15.useState)(() => resolveLocale());
-    const [theme, setTheme] = (0, import_react15.useState)("dark");
-    const [boards, setBoards] = (0, import_react15.useState)([]);
-    const [folders, setFolders] = (0, import_react15.useState)([]);
-    const [sidebarOpen, setSidebarOpen] = (0, import_react15.useState)(true);
-    const [libraryDrawerOpen, setLibraryDrawerOpen] = (0, import_react15.useState)(false);
-    const [settings, setSettings] = (0, import_react15.useState)({
+    const [mountInfo, setMountInfo] = (0, import_react16.useState)(null);
+    const [locale, setLocale] = (0, import_react16.useState)(() => resolveLocale());
+    const [theme, setTheme] = (0, import_react16.useState)("dark");
+    const [boards, setBoards] = (0, import_react16.useState)([]);
+    const [folders, setFolders] = (0, import_react16.useState)([]);
+    const [sidebarOpen, setSidebarOpen] = (0, import_react16.useState)(true);
+    const [libraryDrawerOpen, setLibraryDrawerOpen] = (0, import_react16.useState)(false);
+    const [settings, setSettings] = (0, import_react16.useState)({
       showGrid: true,
       snapToGuides: true,
       autoSaveOnEdit: false,
       pasteExternalAsLibraryAsset: false
     });
-    const [activeBoardAsset, setActiveBoardAsset] = (0, import_react15.useState)(null);
-    const [boardDoc, setBoardDoc] = (0, import_react15.useState)(null);
-    const [revisionId, setRevisionId] = (0, import_react15.useState)("");
-    const [history, setHistory] = (0, import_react15.useState)(() => createHistory([]));
-    const [viewport, setViewport] = (0, import_react15.useState)({ x: 0, y: 0, zoom: 1 });
-    const [linkedAssets, setLinkedAssets] = (0, import_react15.useState)({});
-    const [embeddedBlobs, setEmbeddedBlobs] = (0, import_react15.useState)({});
-    const [loadingBoard, setLoadingBoard] = (0, import_react15.useState)(false);
-    const [saveState, setSaveState] = (0, import_react15.useState)("saved");
-    const [importingEmbeddedId, setImportingEmbeddedId] = (0, import_react15.useState)(null);
-    const [activeTool, setActiveTool] = (0, import_react15.useState)("select");
-    const [spaceHeld, setSpaceHeld] = (0, import_react15.useState)(false);
-    const [selectedIds, setSelectedIds] = (0, import_react15.useState)(() => /* @__PURE__ */ new Set());
-    const [croppingId, setCroppingId] = (0, import_react15.useState)(null);
-    const [strokeColor, setStrokeColor] = (0, import_react15.useState)("#3B82F6");
-    const [fillColor, setFillColor] = (0, import_react15.useState)("transparent");
-    const [strokeWidth, setStrokeWidth] = (0, import_react15.useState)(3);
-    const [eraserSize, setEraserSize] = (0, import_react15.useState)(20);
-    const [fontSize, setFontSize] = (0, import_react15.useState)(16);
-    const [textStyle, setTextStyle] = (0, import_react15.useState)({
+    const [activeBoardAsset, setActiveBoardAsset] = (0, import_react16.useState)(null);
+    const [boardDoc, setBoardDoc] = (0, import_react16.useState)(null);
+    const [revisionId, setRevisionId] = (0, import_react16.useState)("");
+    const [history, setHistory] = (0, import_react16.useState)(() => createHistory([]));
+    const [viewport, setViewport] = (0, import_react16.useState)({ x: 0, y: 0, zoom: 1 });
+    const [linkedAssets, setLinkedAssets] = (0, import_react16.useState)({});
+    const [embeddedBlobs, setEmbeddedBlobs] = (0, import_react16.useState)({});
+    const [loadingBoard, setLoadingBoard] = (0, import_react16.useState)(false);
+    const [saveState, setSaveState] = (0, import_react16.useState)("saved");
+    const [importingEmbeddedId, setImportingEmbeddedId] = (0, import_react16.useState)(null);
+    const [activeTool, setActiveTool] = (0, import_react16.useState)("select");
+    const [spaceHeld, setSpaceHeld] = (0, import_react16.useState)(false);
+    const [selectedIds, setSelectedIds] = (0, import_react16.useState)(() => /* @__PURE__ */ new Set());
+    const [croppingId, setCroppingId] = (0, import_react16.useState)(null);
+    const [strokeColor, setStrokeColor] = (0, import_react16.useState)("#3B82F6");
+    const [fillColor, setFillColor] = (0, import_react16.useState)("transparent");
+    const [strokeWidth, setStrokeWidth] = (0, import_react16.useState)(3);
+    const [eraserSize, setEraserSize] = (0, import_react16.useState)(20);
+    const [fontSize, setFontSize] = (0, import_react16.useState)(16);
+    const [textStyle, setTextStyle] = (0, import_react16.useState)({
       fontWeight: "normal",
       fontStyle: "normal",
       textDecoration: "none",
@@ -22283,28 +23218,28 @@
       strokeColor: "#000000",
       strokeWidth: 0
     });
-    const [textBackground, setTextBackground] = (0, import_react15.useState)({ showBackground: false, backgroundColor: "#ffffff" });
-    const [editingNodeId, setEditingNodeId] = (0, import_react15.useState)(null);
-    const [lineStartHead, setLineStartHead] = (0, import_react15.useState)("none");
-    const [lineEndHead, setLineEndHead] = (0, import_react15.useState)("none");
-    const [lineDashStyle, setLineDashStyle] = (0, import_react15.useState)("solid");
-    const [commandPaletteOpen, setCommandPaletteOpen] = (0, import_react15.useState)(false);
-    const [hideUi, setHideUi] = (0, import_react15.useState)(false);
-    const [contextMenu, setContextMenu] = (0, import_react15.useState)(null);
-    const [showMinimap, setShowMinimap] = (0, import_react15.useState)(true);
-    const [collapsedFrameIds, setCollapsedFrameIds] = (0, import_react15.useState)(() => /* @__PURE__ */ new Set());
-    const [boardSearchOpen, setBoardSearchOpen] = (0, import_react15.useState)(false);
-    const [boardSearchMetadata, setBoardSearchMetadata] = (0, import_react15.useState)({});
-    const [undoToast, setUndoToast] = (0, import_react15.useState)(null);
-    const [dynamicMediaPaused, setDynamicMediaPaused] = (0, import_react15.useState)(false);
-    const [resumeDynamicVideoIds, setResumeDynamicVideoIds] = (0, import_react15.useState)(() => /* @__PURE__ */ new Set());
-    const [snapEnabled, setSnapEnabled] = (0, import_react15.useState)(true);
-    const [pendingBoardSwitch, setPendingBoardSwitch] = (0, import_react15.useState)(null);
-    const [shiftHeld, setShiftHeld] = (0, import_react15.useState)(false);
-    const [altHeld, setAltHeld] = (0, import_react15.useState)(false);
-    const [hoverWorldPos, setHoverWorldPos] = (0, import_react15.useState)(null);
-    const [dragPreview, setDragPreview] = (0, import_react15.useState)(null);
-    const selectTool = (0, import_react15.useCallback)((tool) => {
+    const [textBackground, setTextBackground] = (0, import_react16.useState)({ showBackground: false, backgroundColor: "#ffffff" });
+    const [editingNodeId, setEditingNodeId] = (0, import_react16.useState)(null);
+    const [lineStartHead, setLineStartHead] = (0, import_react16.useState)("none");
+    const [lineEndHead, setLineEndHead] = (0, import_react16.useState)("none");
+    const [lineDashStyle, setLineDashStyle] = (0, import_react16.useState)("solid");
+    const [commandPaletteOpen, setCommandPaletteOpen] = (0, import_react16.useState)(false);
+    const [hideUi, setHideUi] = (0, import_react16.useState)(false);
+    const [contextMenu, setContextMenu] = (0, import_react16.useState)(null);
+    const [showMinimap, setShowMinimap] = (0, import_react16.useState)(true);
+    const [collapsedFrameIds, setCollapsedFrameIds] = (0, import_react16.useState)(() => /* @__PURE__ */ new Set());
+    const [boardSearchOpen, setBoardSearchOpen] = (0, import_react16.useState)(false);
+    const [boardSearchMetadata, setBoardSearchMetadata] = (0, import_react16.useState)({});
+    const [undoToast, setUndoToast] = (0, import_react16.useState)(null);
+    const [dynamicMediaPaused, setDynamicMediaPaused] = (0, import_react16.useState)(false);
+    const [resumeDynamicVideoIds, setResumeDynamicVideoIds] = (0, import_react16.useState)(() => /* @__PURE__ */ new Set());
+    const [snapEnabled, setSnapEnabled] = (0, import_react16.useState)(true);
+    const [pendingBoardSwitch, setPendingBoardSwitch] = (0, import_react16.useState)(null);
+    const [shiftHeld, setShiftHeld] = (0, import_react16.useState)(false);
+    const [altHeld, setAltHeld] = (0, import_react16.useState)(false);
+    const [hoverWorldPos, setHoverWorldPos] = (0, import_react16.useState)(null);
+    const [dragPreview, setDragPreview] = (0, import_react16.useState)(null);
+    const selectTool = (0, import_react16.useCallback)((tool) => {
       const active = document.activeElement;
       if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT") && active.closest(".sb-node")) {
         active.blur();
@@ -22318,60 +23253,72 @@
       }
     }, []);
     const isDrawingTool = activeTool !== "select" && activeTool !== "hand";
-    const [toastMessage, setToastMessage] = (0, import_react15.useState)(null);
-    const [draftStroke, setDraftStroke] = (0, import_react15.useState)(null);
-    const [draftShape, setDraftShape] = (0, import_react15.useState)(null);
-    const [draftConnector, setDraftConnector] = (0, import_react15.useState)(null);
-    const [draftFrame, setDraftFrame] = (0, import_react15.useState)(null);
-    const [marqueeBounds, setMarqueeBounds] = (0, import_react15.useState)(null);
-    const [snapGuides, setSnapGuides] = (0, import_react15.useState)([]);
-    const stageRef = (0, import_react15.useRef)(null);
-    const [stageSize, setStageSize] = (0, import_react15.useState)({ width: 960, height: 640 });
-    const imageElsRef = (0, import_react15.useRef)(/* @__PURE__ */ new Map());
-    const videoElsRef = (0, import_react15.useRef)(/* @__PURE__ */ new Map());
-    const embeddedBlobsRef = (0, import_react15.useRef)(embeddedBlobs);
+    const [toastMessage, setToastMessage] = (0, import_react16.useState)(null);
+    const [draftStroke, setDraftStroke] = (0, import_react16.useState)(null);
+    const [draftShape, setDraftShape] = (0, import_react16.useState)(null);
+    const [draftConnector, setDraftConnector] = (0, import_react16.useState)(null);
+    const [draftFrame, setDraftFrame] = (0, import_react16.useState)(null);
+    const [marqueeBounds, setMarqueeBounds] = (0, import_react16.useState)(null);
+    const [snapGuides, setSnapGuides] = (0, import_react16.useState)([]);
+    const stageRef = (0, import_react16.useRef)(null);
+    const worldRef = (0, import_react16.useRef)(null);
+    const [stageSize, setStageSize] = (0, import_react16.useState)({ width: 960, height: 640 });
+    const stageSizeRef = (0, import_react16.useRef)(stageSize);
+    stageSizeRef.current = stageSize;
+    const stageRectCacheRef = (0, import_react16.useRef)(null);
+    const viewportBusRef = (0, import_react16.useRef)(null);
+    if (!viewportBusRef.current) {
+      viewportBusRef.current = new BoardViewportBus();
+    }
+    const viewportRafRef = (0, import_react16.useRef)(null);
+    const dragHistoryRafRef = (0, import_react16.useRef)(null);
+    const pendingDragItemsRef = (0, import_react16.useRef)(null);
+    const upgradedPreviewAssetsRef = (0, import_react16.useRef)(/* @__PURE__ */ new Set());
+    const imageElsRef = (0, import_react16.useRef)(/* @__PURE__ */ new Map());
+    const videoElsRef = (0, import_react16.useRef)(/* @__PURE__ */ new Map());
+    const embeddedBlobsRef = (0, import_react16.useRef)(embeddedBlobs);
     embeddedBlobsRef.current = embeddedBlobs;
     const items = history.present;
-    const itemsRef = (0, import_react15.useRef)(items);
+    const itemsRef = (0, import_react16.useRef)(items);
     itemsRef.current = items;
-    const visibleItemsRef = (0, import_react15.useRef)(items);
-    const viewportRef = (0, import_react15.useRef)(viewport);
+    const visibleItemsRef = (0, import_react16.useRef)(items);
+    const viewportRef = (0, import_react16.useRef)(viewport);
     viewportRef.current = viewport;
-    const boardDocRef = (0, import_react15.useRef)(boardDoc);
+    const boardDocRef = (0, import_react16.useRef)(boardDoc);
     boardDocRef.current = boardDoc;
-    const activeBoardRef = (0, import_react15.useRef)(activeBoardAsset);
+    const activeBoardRef = (0, import_react16.useRef)(activeBoardAsset);
     activeBoardRef.current = activeBoardAsset;
-    const revisionRef = (0, import_react15.useRef)(revisionId);
+    const revisionRef = (0, import_react16.useRef)(revisionId);
     revisionRef.current = revisionId;
-    const localeRef = (0, import_react15.useRef)(locale);
+    const localeRef = (0, import_react16.useRef)(locale);
     localeRef.current = locale;
-    const editingNodeIdRef = (0, import_react15.useRef)(editingNodeId);
+    const editingNodeIdRef = (0, import_react16.useRef)(editingNodeId);
     editingNodeIdRef.current = editingNodeId;
-    const beginEditNodeRef = (0, import_react15.useRef)(() => {
+    const beginEditNodeRef = (0, import_react16.useRef)(() => {
     });
-    const saveStateRef = (0, import_react15.useRef)(saveState);
+    const saveStateRef = (0, import_react16.useRef)(saveState);
     saveStateRef.current = saveState;
-    const editVersionRef = (0, import_react15.useRef)(0);
-    const editBaseItemsRef = (0, import_react15.useRef)(null);
-    const draftTextIdRef = (0, import_react15.useRef)(null);
-    const mountViewTypeRef = (0, import_react15.useRef)(void 0);
-    const savingInFlightRef = (0, import_react15.useRef)(null);
-    const internalClipboardRef = (0, import_react15.useRef)(null);
-    const pointerStagePosRef = (0, import_react15.useRef)(null);
-    const lastBrushAnchorRef = (0, import_react15.useRef)(null);
-    const draggingLibraryAssetRef = (0, import_react15.useRef)(null);
-    const activeShapeDrawingRef = (0, import_react15.useRef)(false);
-    const resolvePasteWorld = (0, import_react15.useCallback)(() => {
+    const editVersionRef = (0, import_react16.useRef)(0);
+    const editBaseItemsRef = (0, import_react16.useRef)(null);
+    const draftTextIdRef = (0, import_react16.useRef)(null);
+    const mountViewTypeRef = (0, import_react16.useRef)(void 0);
+    const savingInFlightRef = (0, import_react16.useRef)(null);
+    const internalClipboardRef = (0, import_react16.useRef)(null);
+    const pointerStagePosRef = (0, import_react16.useRef)(null);
+    const lastBrushAnchorRef = (0, import_react16.useRef)(null);
+    const draggingLibraryAssetRef = (0, import_react16.useRef)(null);
+    const activeShapeDrawingRef = (0, import_react16.useRef)(false);
+    const resolvePasteWorld = (0, import_react16.useCallback)(() => {
       const pos = pointerStagePosRef.current;
       if (pos) {
         return screenToWorld(viewportRef.current, pos.x, pos.y);
       }
       return screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
     }, [stageSize.height, stageSize.width]);
-    const showToast = (0, import_react15.useCallback)((msg) => {
+    const showToast = (0, import_react16.useCallback)((msg) => {
       setToastMessage(msg);
     }, []);
-    const showActionUndo = (0, import_react15.useCallback)((messageKey, affectedItems) => {
+    const showActionUndo = (0, import_react16.useCallback)((messageKey, affectedItems) => {
       if (affectedItems.length === 0) return;
       const zoom = Math.max(0.1, viewportRef.current.zoom);
       const worldViewport = {
@@ -22396,35 +23343,120 @@
         editVersion: editVersionRef.current
       });
     }, [collapsedFrameIds, stageSize.height, stageSize.width]);
-    (0, import_react15.useEffect)(() => {
+    (0, import_react16.useEffect)(() => {
       if (!toastMessage) return;
       const t = window.setTimeout(() => setToastMessage(null), 2600);
       return () => window.clearTimeout(t);
     }, [toastMessage]);
-    (0, import_react15.useEffect)(() => {
+    const getStageOffset = (0, import_react16.useCallback)((el, force = false) => {
+      const now = performance.now();
+      const cached = stageRectCacheRef.current;
+      if (!force && cached && now - cached.at < 120) {
+        return cached;
+      }
+      const rect = el.getBoundingClientRect();
+      const next = { left: rect.left, top: rect.top, at: now };
+      stageRectCacheRef.current = next;
+      return next;
+    }, []);
+    const applyLiveViewport = (0, import_react16.useCallback)((nextVp, flushSync = false) => {
+      viewportRef.current = nextVp;
+      const worldEl = worldRef.current;
+      if (worldEl) {
+        worldEl.style.transform = `translate3d(${nextVp.x}px, ${nextVp.y}px, 0) scale(${nextVp.zoom})`;
+        worldEl.style.setProperty("--sb-zoom", String(nextVp.zoom));
+        worldEl.classList.toggle("is-high-zoom", nextVp.zoom > 4);
+      }
+      const stageEl = stageRef.current;
+      if (stageEl) {
+        const scaledGridSize = computeScaledGridSize(nextVp.zoom);
+        stageEl.style.backgroundPosition = `${nextVp.x}px ${nextVp.y}px`;
+        stageEl.style.backgroundSize = `${scaledGridSize}px ${scaledGridSize}px`;
+      }
+      viewportBusRef.current?.emit({
+        viewport: nextVp,
+        stageWidth: stageSizeRef.current.width,
+        stageHeight: stageSizeRef.current.height
+      });
+      if (flushSync) {
+        if (viewportRafRef.current !== null) {
+          window.cancelAnimationFrame(viewportRafRef.current);
+          viewportRafRef.current = null;
+        }
+        setViewport(nextVp);
+        return;
+      }
+      if (viewportRafRef.current === null) {
+        viewportRafRef.current = window.requestAnimationFrame(() => {
+          viewportRafRef.current = null;
+          setViewport(viewportRef.current);
+        });
+      }
+    }, []);
+    const scheduleLiveDragItems = (0, import_react16.useCallback)((nextItems) => {
+      itemsRef.current = nextItems;
+      pendingDragItemsRef.current = nextItems;
+      if (dragHistoryRafRef.current === null) {
+        dragHistoryRafRef.current = window.requestAnimationFrame(() => {
+          dragHistoryRafRef.current = null;
+          const latest = pendingDragItemsRef.current;
+          if (latest) {
+            setHistory((prev) => ({ ...prev, present: latest }));
+          }
+        });
+      }
+    }, []);
+    const cancelLiveDragItems = (0, import_react16.useCallback)(() => {
+      if (dragHistoryRafRef.current !== null) {
+        window.cancelAnimationFrame(dragHistoryRafRef.current);
+        dragHistoryRafRef.current = null;
+      }
+      pendingDragItemsRef.current = null;
+    }, []);
+    (0, import_react16.useEffect)(() => {
+      viewportBusRef.current?.emit({
+        viewport,
+        stageWidth: stageSize.width,
+        stageHeight: stageSize.height
+      });
+    }, [stageSize.height, stageSize.width, viewport]);
+    (0, import_react16.useEffect)(() => {
+      return () => {
+        if (viewportRafRef.current !== null) {
+          window.cancelAnimationFrame(viewportRafRef.current);
+          viewportRafRef.current = null;
+        }
+        if (dragHistoryRafRef.current !== null) {
+          window.cancelAnimationFrame(dragHistoryRafRef.current);
+          dragHistoryRafRef.current = null;
+        }
+      };
+    }, []);
+    (0, import_react16.useEffect)(() => {
       const el = stageRef.current;
       if (!el || typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver((entries) => {
+        stageRectCacheRef.current = null;
         const rect = entries[0]?.contentRect;
         if (rect) setStageSize({ width: Math.round(rect.width), height: Math.round(rect.height) });
       });
       ro.observe(el);
       return () => ro.disconnect();
     }, [boardDoc]);
-    const registerImageEl = (0, import_react15.useCallback)((id, el) => {
+    const registerImageEl = (0, import_react16.useCallback)((id, el) => {
       if (el) imageElsRef.current.set(id, el);
       else imageElsRef.current.delete(id);
     }, []);
-    const registerVideoEl = (0, import_react15.useCallback)((id, el) => {
+    const registerVideoEl = (0, import_react16.useCallback)((id, el) => {
       if (el) videoElsRef.current.set(id, el);
       else videoElsRef.current.delete(id);
     }, []);
-    const revokeAllBlobs = (0, import_react15.useCallback)((blobs) => {
+    const revokeAllBlobs = (0, import_react16.useCallback)((blobs) => {
       for (const entry of Object.values(blobs)) {
         URL.revokeObjectURL(entry.blobUrl);
       }
     }, []);
-    const openBoard = (0, import_react15.useCallback)(async (assetId) => {
+    const openBoard = (0, import_react16.useCallback)(async (assetId) => {
       setLoadingBoard(true);
       setSelectedIds(/* @__PURE__ */ new Set());
       setCroppingId(null);
@@ -22485,8 +23517,16 @@
         setBoardDoc({ ...res.document, items: normalizedItems });
         revisionRef.current = res.revisionId;
         setRevisionId(res.revisionId);
+        upgradedPreviewAssetsRef.current.clear();
+        if (viewportRafRef.current !== null) {
+          window.cancelAnimationFrame(viewportRafRef.current);
+          viewportRafRef.current = null;
+        }
+        cancelLiveDragItems();
+        const initialVp = res.document.viewport ?? { x: 0, y: 0, zoom: 1 };
+        viewportRef.current = initialVp;
         setHistory(createHistory(normalizedItems));
-        setViewport(res.document.viewport ?? { x: 0, y: 0, zoom: 1 });
+        setViewport(initialVp);
         setLinkedAssets(res.linkedAssets ?? {});
         setEmbeddedBlobs(nextBlobs);
         setSaveState("saved");
@@ -22500,8 +23540,8 @@
       } finally {
         setLoadingBoard(false);
       }
-    }, [revokeAllBlobs, showToast]);
-    const requestOpenBoard = (0, import_react15.useCallback)((assetId) => {
+    }, [cancelLiveDragItems, revokeAllBlobs, showToast]);
+    const requestOpenBoard = (0, import_react16.useCallback)((assetId) => {
       const current = activeBoardRef.current;
       if (current && current.assetId !== assetId && (saveStateRef.current === "dirty" || saveStateRef.current === "error")) {
         setPendingBoardSwitch(assetId);
@@ -22509,13 +23549,13 @@
       }
       void openBoard(assetId);
     }, [openBoard]);
-    const refreshBoardsList = (0, import_react15.useCallback)(async () => {
+    const refreshBoardsList = (0, import_react16.useCallback)(async () => {
       const res = await hostBridge.invokeCommand("board.list");
       setBoards(res.boards);
       setFolders(res.folders);
       return res;
     }, []);
-    (0, import_react15.useEffect)(() => {
+    (0, import_react16.useEffect)(() => {
       hostBridge.init();
       const unsubTheme = hostBridge.onThemeChanged((nextTheme) => setTheme(nextTheme));
       const unsubState = hostBridge.onStateChanged((state) => {
@@ -22559,7 +23599,7 @@
         revokeAllBlobs(embeddedBlobsRef.current);
       };
     }, [openBoard, refreshBoardsList, revokeAllBlobs]);
-    const commitItems = (0, import_react15.useCallback)((nextItems, recordUndo = true, markDirty = true) => {
+    const commitItems = (0, import_react16.useCallback)((nextItems, recordUndo = true, markDirty = true) => {
       itemsRef.current = nextItems;
       setHistory((prev) => recordUndo ? pushHistory(prev, nextItems) : { ...prev, present: nextItems });
       if (recordUndo || markDirty) setUndoToast(null);
@@ -22568,14 +23608,14 @@
         setSaveState("dirty");
       }
     }, []);
-    const commitAutoArrange = (0, import_react15.useCallback)((nextItems) => {
+    const commitAutoArrange = (0, import_react16.useCallback)((nextItems) => {
       const currentItems = itemsRef.current;
       const affected = nextItems.filter((item, index) => item !== currentItems[index]);
       if (affected.length === 0) return;
       commitItems(nextItems, true);
       showActionUndo("undoArrangeMessage", affected);
     }, [commitItems, showActionUndo]);
-    const beginEditNode = (0, import_react15.useCallback)((nodeId) => {
+    const beginEditNode = (0, import_react16.useCallback)((nodeId) => {
       if (nodeId) {
         setUndoToast(null);
         if (editingNodeIdRef.current !== nodeId) {
@@ -22607,7 +23647,7 @@
       setEditingNodeId(nodeId);
     }, [commitItems]);
     beginEditNodeRef.current = beginEditNode;
-    const updateItem = (0, import_react15.useCallback)((id, patch, recordUndo = true) => {
+    const updateItem = (0, import_react16.useCallback)((id, patch, recordUndo = true) => {
       if (recordUndo && draftTextIdRef.current === id) {
         draftTextIdRef.current = null;
         const existing = itemsRef.current.find((it) => it.id === id && it.kind === "text");
@@ -22643,7 +23683,7 @@
       const markDirty = draftTextIdRef.current === id ? false : !isPassiveMetaPatch(patch);
       commitItems(next, false, markDirty);
     }, [commitItems]);
-    const saveBoard = (0, import_react15.useCallback)(async () => {
+    const saveBoard = (0, import_react16.useCallback)(async () => {
       if (savingInFlightRef.current) {
         const prevOk = await savingInFlightRef.current;
         if (saveStateRef.current !== "dirty") return prevOk;
@@ -22745,19 +23785,19 @@
       savingInFlightRef.current = run;
       return run;
     }, [theme]);
-    (0, import_react15.useEffect)(() => {
+    (0, import_react16.useEffect)(() => {
       const isDirty = Boolean(boardDoc) && (saveState === "dirty" || saveState === "error");
       hostBridge.notifyDirtyState(isDirty, activeBoardAsset?.displayName ?? boardDoc?.title);
     }, [activeBoardAsset?.displayName, boardDoc, saveState]);
-    (0, import_react15.useEffect)(() => hostBridge.onSaveRequested(() => saveBoard()), [saveBoard]);
-    (0, import_react15.useEffect)(() => {
+    (0, import_react16.useEffect)(() => hostBridge.onSaveRequested(() => saveBoard()), [saveBoard]);
+    (0, import_react16.useEffect)(() => {
       if (saveState !== "dirty" || !settings.autoSaveOnEdit) return;
       const timer = window.setTimeout(() => {
         void saveBoard();
       }, 350);
       return () => window.clearTimeout(timer);
     }, [saveState, settings.autoSaveOnEdit, saveBoard, items, boardDoc]);
-    const insertLinkedAssets = (0, import_react15.useCallback)((assetsToInsert, centerWorld) => {
+    const insertLinkedAssets = (0, import_react16.useCallback)((assetsToInsert, centerWorld) => {
       if (assetsToInsert.length === 0) return;
       const origin = centerWorld ?? screenToWorld(viewportRef.current, stageSize.width / 2, stageSize.height / 2);
       const slots = computeLinkedInsertSlots(assetsToInsert, origin);
@@ -22834,7 +23874,7 @@
       commitItems([...itemsRef.current, ...created], true);
       setSelectedIds(new Set(created.map((c) => c.id)));
     }, [commitItems, linkedAssets, stageSize.height, stageSize.width]);
-    const insertExternalFiles = (0, import_react15.useCallback)(async (files, centerWorld) => {
+    const insertExternalFiles = (0, import_react16.useCallback)(async (files, centerWorld) => {
       const isSupportedMedia = (file) => file.type.startsWith("image/") || file.type.startsWith("video/") || file.type.startsWith("audio/");
       const acceptedFiles = files.slice(0, MAX_EXTERNAL_PASTE_FILES);
       const overPasteLimitFiles = files.slice(MAX_EXTERNAL_PASTE_FILES);
@@ -22990,7 +24030,7 @@
       showToast(translate(locale, "pasteEmbeddedToast", { count: created.length }));
       showImportSkips();
     }, [commitItems, insertLinkedAssets, locale, settings.pasteExternalAsLibraryAsset, showToast, stageSize.height, stageSize.width]);
-    const handleSaveEmbeddedToLibrary = (0, import_react15.useCallback)(async (item, targetFolderId) => {
+    const handleSaveEmbeddedToLibrary = (0, import_react16.useCallback)(async (item, targetFolderId) => {
       if (item.source.kind !== "embedded") return;
       const { attachmentId, fileName } = item.source;
       const blobEntry = embeddedBlobsRef.current[attachmentId];
@@ -23034,7 +24074,7 @@
         setImportingEmbeddedId(null);
       }
     }, [updateItem, showToast]);
-    const handleBatchSaveEmbeddedToLibrary = (0, import_react15.useCallback)(async (selected, targetFolderId = activeBoardRef.current?.managedFolderId ?? null) => {
+    const handleBatchSaveEmbeddedToLibrary = (0, import_react16.useCallback)(async (selected, targetFolderId = activeBoardRef.current?.managedFolderId ?? null) => {
       const result = await saveEmbeddedMediaSequentially(
         selected,
         targetFolderId,
@@ -23056,7 +24096,7 @@
         }));
       }
     }, [handleSaveEmbeddedToLibrary, showToast]);
-    const handleExtractVideoFrame = (0, import_react15.useCallback)((item, videoEl) => {
+    const handleExtractVideoFrame = (0, import_react16.useCallback)((item, videoEl) => {
       if (videoEl.videoWidth <= 0 || videoEl.videoHeight <= 0) return;
       const canvas = document.createElement("canvas");
       canvas.width = videoEl.videoWidth;
@@ -23115,7 +24155,7 @@
         });
       }, "image/png");
     }, [commitItems, locale, showToast]);
-    const handleExtractPalette = (0, import_react15.useCallback)((itemId) => {
+    const handleExtractPalette = (0, import_react16.useCallback)((itemId) => {
       const img = imageElsRef.current.get(itemId);
       const target = itemsRef.current.find((it) => it.id === itemId);
       if (!img || !target || target.kind !== "image") return;
@@ -23136,7 +24176,7 @@
       commitItems([...itemsRef.current, swatch], true);
       setSelectedIds(/* @__PURE__ */ new Set([swatch.id]));
     }, [commitItems, locale]);
-    const copySelectedToInternalClipboard = (0, import_react15.useCallback)((ids = selectedIds) => {
+    const copySelectedToInternalClipboard = (0, import_react16.useCallback)((ids = selectedIds) => {
       const selected = itemsRef.current.filter((it) => ids.has(it.id));
       if (selected.length === 0) return null;
       const copiedAt = Date.now();
@@ -23155,7 +24195,7 @@
       }).catch(() => void 0);
       return copyToken;
     }, [selectedIds]);
-    const cutSelectedToInternalClipboard = (0, import_react15.useCallback)((ids = selectedIds) => {
+    const cutSelectedToInternalClipboard = (0, import_react16.useCallback)((ids = selectedIds) => {
       const cuttableIds = new Set(itemsRef.current.filter((item) => ids.has(item.id) && !item.locked).map((item) => item.id));
       if (cuttableIds.size === 0) return null;
       const token = copySelectedToInternalClipboard(cuttableIds);
@@ -23165,7 +24205,7 @@
       setSelectedIds((current) => new Set([...current].filter((id) => !cuttableIds.has(id))));
       return token;
     }, [commitItems, copySelectedToInternalClipboard, selectedIds]);
-    const pasteInternalClipboard = (0, import_react15.useCallback)((targetWorld) => {
+    const pasteInternalClipboard = (0, import_react16.useCallback)((targetWorld) => {
       const buf = internalClipboardRef.current;
       if (!buf || buf.items.length === 0) return false;
       const z = nextZ(itemsRef.current);
@@ -23184,7 +24224,7 @@
       internalClipboardRef.current = { ...buf, items: clones };
       return true;
     }, [commitItems]);
-    const handleHostPaste = (0, import_react15.useCallback)(async (targetWorld, nativeFiles = []) => {
+    const handleHostPaste = (0, import_react16.useCallback)(async (targetWorld, nativeFiles = []) => {
       try {
         const clip = await hostBridge.invokeCommand("board.paste-clipboard", {
           ...nativeFiles.length > 0 ? { checkAssetsOnly: true } : {},
@@ -23273,7 +24313,7 @@
         return pasteInternalClipboard(targetWorld);
       }
     }, [insertExternalFiles, insertLinkedAssets, pasteInternalClipboard, settings.pasteExternalAsLibraryAsset, showToast]);
-    const createRegionFromSelection = (0, import_react15.useCallback)((targetIds) => {
+    const createRegionFromSelection = (0, import_react16.useCallback)((targetIds) => {
       const ids = targetIds ?? selectedIds;
       const sel = visibleItemsRef.current.filter((it) => ids.has(it.id));
       if (sel.length === 0) return;
@@ -23304,8 +24344,8 @@
       commitItems([...next, frame], true);
       setSelectedIds(/* @__PURE__ */ new Set([frame.id]));
     }, [commitItems, selectedIds]);
-    const nativePasteHandledRef = (0, import_react15.useRef)(0);
-    (0, import_react15.useEffect)(() => {
+    const nativePasteHandledRef = (0, import_react16.useRef)(0);
+    (0, import_react16.useEffect)(() => {
       const onCopy = (e) => {
         if (!boardDocRef.current || editingNodeIdRef.current !== null || selectedIds.size === 0) return;
         const target = e.target;
@@ -23387,7 +24427,7 @@
         window.removeEventListener("paste", onPaste);
       };
     }, [commitItems, copySelectedToInternalClipboard, cutSelectedToInternalClipboard, fontSize, handleHostPaste, pasteInternalClipboard, resolvePasteWorld, selectedIds.size, strokeColor, textBackground, textStyle]);
-    (0, import_react15.useEffect)(() => {
+    (0, import_react16.useEffect)(() => {
       const onKeyDown = (e) => {
         if (e.key === "Shift") setShiftHeld(true);
         if (e.key === "Alt") setAltHeld(true);
@@ -23519,7 +24559,23 @@
         }
         if (mod && e.key === "0") {
           e.preventDefault();
-          setViewport((vp) => zoomAtScreenPoint(vp, 1, stageSize.width / 2, stageSize.height / 2));
+          applyLiveViewport(zoomAtScreenPoint(viewportRef.current, 1, stageSize.width / 2, stageSize.height / 2), true);
+          return;
+        }
+        if (mod && (e.key === "=" || e.key === "+" || e.code === "NumpadAdd")) {
+          e.preventDefault();
+          applyLiveViewport(
+            zoomAtScreenPoint(viewportRef.current, viewportRef.current.zoom * 1.25, stageSize.width / 2, stageSize.height / 2),
+            true
+          );
+          return;
+        }
+        if (mod && (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract")) {
+          e.preventDefault();
+          applyLiveViewport(
+            zoomAtScreenPoint(viewportRef.current, viewportRef.current.zoom / 1.25, stageSize.width / 2, stageSize.height / 2),
+            true
+          );
           return;
         }
         if (e.shiftKey && !mod && !e.altKey && e.code === "Digit1") {
@@ -23618,8 +24674,8 @@
         window.removeEventListener("keyup", onKeyUp);
         window.removeEventListener("blur", onWindowBlur);
       };
-    }, [boardSearchOpen, commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, cutSelectedToInternalClipboard, handleHostPaste, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showActionUndo, showToast, stageSize.height, stageSize.width]);
-    (0, import_react15.useEffect)(() => {
+    }, [applyLiveViewport, boardSearchOpen, commandPaletteOpen, commitItems, copySelectedToInternalClipboard, createRegionFromSelection, cutSelectedToInternalClipboard, handleHostPaste, pasteInternalClipboard, pendingBoardSwitch, resolvePasteWorld, saveBoard, selectTool, selectedIds, showActionUndo, showToast, stageSize.height, stageSize.width]);
+    (0, import_react16.useEffect)(() => {
       const el = stageRef.current;
       if (!el) return;
       const wheelSession = { lastIntent: null, lastEventAt: 0 };
@@ -23639,30 +24695,32 @@
           IS_MAC
         );
         if (intent === "pan") {
-          setViewport((vp) => ({
-            ...vp,
-            x: vp.x - e.deltaX,
-            y: vp.y - e.deltaY
-          }));
+          const cur2 = viewportRef.current;
+          applyLiveViewport({
+            ...cur2,
+            x: cur2.x - e.deltaX,
+            y: cur2.y - e.deltaY
+          });
           return;
         }
-        const rect = el.getBoundingClientRect();
-        const sx = e.clientX - rect.left;
-        const sy = e.clientY - rect.top;
+        const offset = getStageOffset(el);
+        const sx = e.clientX - offset.left;
+        const sy = e.clientY - offset.top;
         const rawDelta = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaMode === 2 ? e.deltaY * 400 : e.deltaY;
         const clamped = Math.max(-240, Math.min(240, rawDelta));
         const sensitivity = e.ctrlKey || e.metaKey ? 8e-3 : 18e-4;
         const factor = Math.exp(-clamped * sensitivity);
-        setViewport((vp) => zoomAtScreenPoint(vp, vp.zoom * factor, sx, sy));
+        const cur = viewportRef.current;
+        applyLiveViewport(zoomAtScreenPoint(cur, cur.zoom * factor, sx, sy));
       };
       el.addEventListener("wheel", onWheel, { passive: false });
       return () => el.removeEventListener("wheel", onWheel);
-    }, [boardDoc]);
+    }, [applyLiveViewport, boardDoc, getStageOffset]);
     const handleStageMouseDown = (e) => {
       setContextMenu(null);
       if (!stageRef.current || !boardDoc) return;
       if (e.button === 2) return;
-      const rect = stageRef.current.getBoundingClientRect();
+      const rect = getStageOffset(stageRef.current, true);
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
       const world = screenToWorld(viewportRef.current, sx, sy);
@@ -23673,7 +24731,7 @@
         const startY = e.clientY;
         document.body.style.cursor = "grabbing";
         const onMove = (ev) => {
-          setViewport({
+          applyLiveViewport({
             ...startVp,
             x: startVp.x + (ev.clientX - startX),
             y: startVp.y + (ev.clientY - startY)
@@ -23683,6 +24741,7 @@
           document.body.style.cursor = "";
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
+          applyLiveViewport(viewportRef.current, true);
         };
         window.addEventListener("mousemove", onMove);
         window.addEventListener("mouseup", onUp);
@@ -24107,7 +25166,7 @@
         window.addEventListener("mouseup", onUp);
       }
     };
-    const handleNodePointerDown = (0, import_react15.useCallback)((e, item) => {
+    const handleNodePointerDown = (0, import_react16.useCallback)((e, item) => {
       if (e.button !== 0 || spaceHeld || activeTool === "hand") return;
       e.stopPropagation();
       if (activeTool === "eraser") {
@@ -24184,15 +25243,16 @@
         }
         if (activeClones) {
           const movedClones = activeClones.map((clone) => moveItemBy(clone, dx, dy));
-          setHistory((prev) => ({ ...prev, present: [...baseItems, ...movedClones] }));
+          scheduleLiveDragItems([...baseItems, ...movedClones]);
         } else {
           const next = baseItems.map((it) => dragIds.has(it.id) ? moveItemBy(it, dx, dy) : it);
-          setHistory((prev) => ({ ...prev, present: next }));
+          scheduleLiveDragItems(next);
         }
       };
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        cancelLiveDragItems();
         document.body.style.cursor = "";
         setSnapGuides([]);
         if (!moved && enterEditOnClick) {
@@ -24230,8 +25290,8 @@
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
-    }, [activeTool, commitItems, selectedIds, snapEnabled, spaceHeld]);
-    const handleStartVectorResize = (0, import_react15.useCallback)((e, item, handle) => {
+    }, [activeTool, cancelLiveDragItems, commitItems, scheduleLiveDragItems, selectedIds, snapEnabled, spaceHeld]);
+    const handleStartVectorResize = (0, import_react16.useCallback)((e, item, handle) => {
       if (item.locked) return;
       const startX = e.clientX;
       const startY = e.clientY;
@@ -24290,11 +25350,12 @@
           }
           return it;
         });
-        setHistory((prev) => ({ ...prev, present: next }));
+        scheduleLiveDragItems(next);
       };
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        cancelLiveDragItems();
         if (!didMove) return;
         const finalItems = itemsRef.current;
         editVersionRef.current += 1;
@@ -24304,11 +25365,12 @@
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
-    }, []);
-    const handleStartLineHandleDrag = (0, import_react15.useCallback)((e, item, handle) => {
+    }, [cancelLiveDragItems, scheduleLiveDragItems]);
+    const handleStartLineHandleDrag = (0, import_react16.useCallback)((e, item, handle) => {
       if (item.locked) return;
       const stageEl = stageRef.current;
       if (!stageEl) return;
+      const stageOffset = getStageOffset(stageEl, true);
       const baseItems = itemsRef.current;
       let didMove = false;
       const itemsMap = new Map(baseItems.map((it) => [it.id, it]));
@@ -24317,8 +25379,7 @@
       const onMove = (ev) => {
         if (ev.clientX === e.clientX && ev.clientY === e.clientY) return;
         didMove = true;
-        const rect = stageEl.getBoundingClientRect();
-        const pt = screenToWorld(viewportRef.current, ev.clientX - rect.left, ev.clientY - rect.top);
+        const pt = screenToWorld(viewportRef.current, ev.clientX - stageOffset.left, ev.clientY - stageOffset.top);
         const next = baseItems.map((it) => {
           if (it.id !== item.id) return it;
           if (it.kind === "shape") {
@@ -24401,11 +25462,12 @@
           }
           return it;
         });
-        setHistory((prev) => ({ ...prev, present: next }));
+        scheduleLiveDragItems(next);
       };
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        cancelLiveDragItems();
         if (!didMove) return;
         const finalItems = itemsRef.current;
         editVersionRef.current += 1;
@@ -24415,12 +25477,12 @@
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
-    }, []);
-    const handleResetLineCurve = (0, import_react15.useCallback)((item) => {
+    }, [cancelLiveDragItems, getStageOffset, scheduleLiveDragItems]);
+    const handleResetLineCurve = (0, import_react16.useCallback)((item) => {
       if (item.locked) return;
       updateItem(item.id, { controlPoint: null }, true);
     }, [updateItem]);
-    const handleStartResize = (0, import_react15.useCallback)((e, item, handle) => {
+    const handleStartResize = (0, import_react16.useCallback)((e, item, handle) => {
       if (!("x" in item && "y" in item && "w" in item && "h" in item)) return;
       if (!Number.isFinite(item.x) || !Number.isFinite(item.y) || !Number.isFinite(item.w) || !Number.isFinite(item.h)) {
         return;
@@ -24467,7 +25529,7 @@
           const next2 = baseItems.map(
             (it) => it.id === item.id ? { ...it, crop: { x: nx, y: ny, w: nw, h: nh } } : it
           );
-          setHistory((prev) => ({ ...prev, present: next2 }));
+          scheduleLiveDragItems(next2);
           return;
         }
         const keepRatio = item.kind === "image" || item.kind === "video" ? !ev.shiftKey : ev.shiftKey;
@@ -24510,11 +25572,12 @@
           return;
         }
         const next = baseItems.map((it) => it.id === item.id ? { ...it, x, y, w, h } : it);
-        setHistory((prev) => ({ ...prev, present: next }));
+        scheduleLiveDragItems(next);
       };
       const onUp = () => {
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
+        cancelLiveDragItems();
         setSnapGuides([]);
         if (!didMove) return;
         const finalItems = itemsRef.current;
@@ -24525,8 +25588,8 @@
       };
       window.addEventListener("mousemove", onMove);
       window.addEventListener("mouseup", onUp);
-    }, [croppingId, snapEnabled]);
-    const handleStartLibraryAssetDrag = (0, import_react15.useCallback)((asset, startEvent, onDragStarted) => {
+    }, [cancelLiveDragItems, croppingId, scheduleLiveDragItems, snapEnabled]);
+    const handleStartLibraryAssetDrag = (0, import_react16.useCallback)((asset, startEvent, onDragStarted) => {
       if (!boardDoc) return;
       const startX = startEvent.clientX;
       const startY = startEvent.clientY;
@@ -24653,7 +25716,7 @@
         void insertExternalFiles(files, snapped.world);
       }
     };
-    const renderImageToClipboard = (0, import_react15.useCallback)(async (requestedItems, requestedBounds) => {
+    const renderImageToClipboard = (0, import_react16.useCallback)(async (requestedItems, requestedBounds) => {
       if (visibleItemsRef.current.length === 0) {
         showToast(translate(localeRef.current, "renderEmptyToast"));
         return;
@@ -24697,18 +25760,18 @@
         showToast(translate(localeRef.current, "renderFailedToast"));
       }
     }, [selectedIds, showToast, theme]);
-    const visibleItems = (0, import_react15.useMemo)(
+    const visibleItems = (0, import_react16.useMemo)(
       () => getVisibleBoardItems(items, collapsedFrameIds).map(
         (item) => item.kind === "frame" && collapsedFrameIds.has(item.id) ? { ...item, h: getFrameDisplayHeight(item, true) } : item
       ),
       [collapsedFrameIds, items]
     );
     visibleItemsRef.current = visibleItems;
-    const selectedItems = (0, import_react15.useMemo)(
+    const selectedItems = (0, import_react16.useMemo)(
       () => visibleItems.filter((it) => selectedIds.has(it.id)),
       [selectedIds, visibleItems]
     );
-    const applyVisibleLayout = (0, import_react15.useCallback)((layout, activeIds) => {
+    const applyVisibleLayout = (0, import_react16.useCallback)((layout, activeIds) => {
       const visibleIds = new Set(visibleItems.map((item) => item.id));
       const visibleSelection = new Set([...activeIds].filter((id) => visibleIds.has(id)));
       if (activeIds.size > 0 && visibleSelection.size === 0) return items;
@@ -24739,21 +25802,21 @@
         return laidOut;
       });
     }, [collapsedFrameIds, items, visibleItems]);
-    const singleMediaItem = (0, import_react15.useMemo)(() => {
+    const singleMediaItem = (0, import_react16.useMemo)(() => {
       if (selectedItems.length !== 1) return null;
       const first = selectedItems[0];
       if (!first || first.kind !== "image" && first.kind !== "video" && first.kind !== "audio") return null;
       return first;
     }, [selectedItems]);
-    const singleLinkedAsset = (0, import_react15.useMemo)(() => {
+    const singleLinkedAsset = (0, import_react16.useMemo)(() => {
       if (!singleMediaItem || singleMediaItem.source.kind !== "asset") return null;
       return linkedAssets[singleMediaItem.source.assetId] ?? null;
     }, [linkedAssets, singleMediaItem]);
-    const singleEmbeddedItem = (0, import_react15.useMemo)(() => {
+    const singleEmbeddedItem = (0, import_react16.useMemo)(() => {
       if (!singleMediaItem || singleMediaItem.source.kind !== "embedded") return null;
       return singleMediaItem;
     }, [singleMediaItem]);
-    const visibleMediaWorld = (0, import_react15.useMemo)(() => {
+    const visibleMediaWorld = (0, import_react16.useMemo)(() => {
       const marginWorld = 400 / Math.max(0.1, viewport.zoom);
       const minX = -viewport.x / viewport.zoom - marginWorld;
       const minY = -viewport.y / viewport.zoom - marginWorld;
@@ -24768,11 +25831,11 @@
         height
       };
     }, [stageSize.height, stageSize.width, viewport.x, viewport.y, viewport.zoom]);
-    const frames = (0, import_react15.useMemo)(
+    const frames = (0, import_react16.useMemo)(
       () => visibleItems.filter((it) => it.kind === "frame"),
       [visibleItems]
     );
-    const mediaItems = (0, import_react15.useMemo)(
+    const mediaItems = (0, import_react16.useMemo)(
       () => visibleItems.filter((it) => {
         if (it.hidden || it.kind !== "image" && it.kind !== "video" && it.kind !== "audio") return false;
         if (selectedIds.has(it.id)) return true;
@@ -24780,14 +25843,14 @@
       }),
       [selectedIds, visibleItems, visibleMediaWorld]
     );
-    const annotationItems = (0, import_react15.useMemo)(
+    const annotationItems = (0, import_react16.useMemo)(
       () => visibleItems.filter((it) => it.kind === "sticky" || it.kind === "text" || it.kind === "pin" || it.kind === "swatch" || it.kind === "frame"),
       [visibleItems]
     );
-    const searchableAssetIds = (0, import_react15.useMemo)(() => [...new Set(items.flatMap(
+    const searchableAssetIds = (0, import_react16.useMemo)(() => [...new Set(items.flatMap(
       (item) => (item.kind === "image" || item.kind === "video" || item.kind === "audio") && item.source.kind === "asset" ? [item.source.assetId] : []
     ))], [items]);
-    (0, import_react15.useEffect)(() => {
+    (0, import_react16.useEffect)(() => {
       if (!boardSearchOpen) return;
       let cancelled = false;
       void Promise.all(searchableAssetIds.map(async (assetId) => {
@@ -24809,7 +25872,7 @@
         cancelled = true;
       };
     }, [boardSearchOpen, linkedAssets, searchableAssetIds]);
-    const toggleFrameCollapsed = (0, import_react15.useCallback)((frameId) => {
+    const toggleFrameCollapsed = (0, import_react16.useCallback)((frameId) => {
       const wasCollapsed = collapsedFrameIds.has(frameId);
       setCollapsedFrameIds((previous) => {
         const next = toggleCollapsedFrame(previous, frameId);
@@ -24820,7 +25883,7 @@
         setSelectedIds((selected) => new Set([...selected].filter((id) => !memberIds.has(id))));
       }
     }, [collapsedFrameIds]);
-    const navigateToBoardItem = (0, import_react15.useCallback)((itemId) => {
+    const navigateToBoardItem = (0, import_react16.useCallback)((itemId) => {
       const item = itemsRef.current.find((candidate) => candidate.id === itemId);
       if (!item) return;
       const ancestorFrameIds = [...collapsedFrameIds].filter(
@@ -24842,10 +25905,10 @@
         y: stageSize.height / 2 - (bounds.minY + bounds.maxY) / 2 * current.zoom
       }));
     }, [collapsedFrameIds, stageSize.height, stageSize.width]);
-    const dynamicMediaCount = (0, import_react15.useMemo)(() => visibleItems.filter(
+    const dynamicMediaCount = (0, import_react16.useMemo)(() => visibleItems.filter(
       (item) => item.kind === "video" || item.kind === "image" && isGifMediaItem(item, item.source.kind === "asset" ? linkedAssets[item.source.assetId] : void 0)
     ).length, [linkedAssets, visibleItems]);
-    const toggleDynamicMedia = (0, import_react15.useCallback)(() => {
+    const toggleDynamicMedia = (0, import_react16.useCallback)(() => {
       if (!dynamicMediaPaused) {
         setResumeDynamicVideoIds(new Set([...videoElsRef.current.entries()].filter(([, video]) => !video.paused).map(([id]) => id)));
         setDynamicMediaPaused(true);
@@ -24853,7 +25916,7 @@
         setDynamicMediaPaused(false);
       }
     }, [dynamicMediaPaused]);
-    const markDynamicVideoResumed = (0, import_react15.useCallback)((id) => {
+    const markDynamicVideoResumed = (0, import_react16.useCallback)((id) => {
       setResumeDynamicVideoIds((previous) => {
         if (!previous.has(id)) return previous;
         const next = new Set(previous);
@@ -24861,13 +25924,40 @@
         return next;
       });
     }, []);
-    const missingAssetItems = (0, import_react15.useMemo)(() => items.filter((item) => {
+    const handleCopyColor = (0, import_react16.useCallback)((hex) => {
+      void navigator.clipboard?.writeText(hex).catch(() => void 0);
+      setStrokeColor(hex);
+      showToast(translate(localeRef.current, "pickedColorToast", { color: hex }));
+    }, [showToast]);
+    const handleDoubleClickMedia = (0, import_react16.useCallback)((node) => {
+      if (node.source.kind === "asset") {
+        void hostBridge.invokeCommand("board.reveal-asset", {
+          assetId: node.source.assetId,
+          openViewer: true
+        });
+      }
+    }, []);
+    const handleNodeUpdateItem = (0, import_react16.useCallback)((id, patch, commit) => {
+      updateItem(id, patch, commit);
+    }, [updateItem]);
+    const handleCollapseMinimap = (0, import_react16.useCallback)(() => {
+      setShowMinimap(false);
+    }, []);
+    const handleJumpToWorld = (0, import_react16.useCallback)((wx, wy) => {
+      const cur = viewportRef.current;
+      applyLiveViewport({
+        ...cur,
+        x: stageSizeRef.current.width / 2 - wx * cur.zoom,
+        y: stageSizeRef.current.height / 2 - wy * cur.zoom
+      });
+    }, [applyLiveViewport]);
+    const missingAssetItems = (0, import_react16.useMemo)(() => items.filter((item) => {
       if (item.kind !== "image" && item.kind !== "video" && item.kind !== "audio" || item.source.kind !== "asset") return false;
       const asset = linkedAssets[item.source.assetId];
       return !asset || Boolean(asset.deletedAt) || asset.availability === "missing";
     }), [items, linkedAssets]);
     const isSidebarMode = mountInfo?.viewType !== "format-viewer";
-    const commandPaletteActions = (0, import_react15.useMemo)(() => [
+    const commandPaletteActions = (0, import_react16.useMemo)(() => [
       {
         id: "open-library",
         label: translate(locale, "toggleLibraryDrawer"),
@@ -24962,7 +26052,7 @@
         run: () => selectTool("frame")
       }
     ], [hideUi, locale, renderImageToClipboard, saveBoard, selectTool, stageSize.height, stageSize.width]);
-    const contextMenuEntries = (0, import_react15.useMemo)(() => {
+    const contextMenuEntries = (0, import_react16.useMemo)(() => {
       if (!contextMenu || !boardDoc) return [];
       const activeIds = contextMenu.nodeId && !selectedIds.has(contextMenu.nodeId) ? /* @__PURE__ */ new Set([contextMenu.nodeId]) : selectedIds;
       const sel = visibleItems.filter((it) => activeIds.has(it.id));
@@ -25606,9 +26696,9 @@
             },
             onMouseMove: (e) => {
               if (!stageRef.current) return;
-              const rect = stageRef.current.getBoundingClientRect();
-              const sx = e.clientX - rect.left;
-              const sy = e.clientY - rect.top;
+              const offset = getStageOffset(stageRef.current);
+              const sx = e.clientX - offset.left;
+              const sy = e.clientY - offset.top;
               pointerStagePosRef.current = { x: sx, y: sy };
               if (e.shiftKey && !shiftHeld) setShiftHeld(true);
               else if (!e.shiftKey && shiftHeld) setShiftHeld(false);
@@ -25622,14 +26712,7 @@
             },
             ref: stageRef,
             style: (() => {
-              let gridWorldStep = 24;
-              while (gridWorldStep * viewport.zoom < 14 && gridWorldStep < 1536) {
-                gridWorldStep *= 2;
-              }
-              while (gridWorldStep * viewport.zoom > 56 && gridWorldStep > 6) {
-                gridWorldStep /= 2;
-              }
-              const scaledGridSize = gridWorldStep * viewport.zoom;
+              const scaledGridSize = computeScaledGridSize(viewport.zoom);
               let stageCursor;
               if (!spaceHeld && activeTool !== "hand") {
                 if (activeTool === "pen") {
@@ -25656,9 +26739,10 @@
                 /* @__PURE__ */ (0, import_jsx_runtime20.jsxs)(
                   "div",
                   {
-                    className: "sb-world",
+                    className: `sb-world${viewport.zoom > 4 ? " is-high-zoom" : ""}`,
+                    ref: worldRef,
                     style: {
-                      transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
+                      transform: `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.zoom})`,
                       "--sb-zoom": viewport.zoom
                     },
                     children: [
@@ -25671,15 +26755,11 @@
                           items: annotationItems,
                           locale,
                           onChangeEditingId: beginEditNode,
-                          onCopyColor: (hex) => {
-                            void navigator.clipboard?.writeText(hex).catch(() => void 0);
-                            setStrokeColor(hex);
-                            showToast(translate(locale, "pickedColorToast", { color: hex }));
-                          },
+                          onCopyColor: handleCopyColor,
                           onPointerDownNode: handleNodePointerDown,
                           onStartResize: handleStartResize,
                           onToggleFrameCollapse: toggleFrameCollapsed,
-                          onUpdateItem: (id, patch, commit) => updateItem(id, patch, commit),
+                          onUpdateItem: handleNodeUpdateItem,
                           selectedIds
                         }
                       ),
@@ -25688,7 +26768,15 @@
                         const isAudio = item.kind === "audio" || item.kind === "image" && linked?.mediaType === "audio";
                         const isGif = item.kind === "image" && isGifMediaItem(item, linked);
                         const gifPlaying = isGif && item.autoPlay !== false && !dynamicMediaPaused;
-                        const mediaKind = isAudio || item.kind === "video" || gifPlaying ? "source" : isGif ? "thumbnail" : Math.max(item.w, item.h) * viewport.zoom < 520 || linked && linked.mediaType !== "image" ? "thumbnail" : "preview";
+                        const cropFactor = item.kind === "image" && item.crop ? Math.max(1 / Math.max(0.05, item.crop.w), 1 / Math.max(0.05, item.crop.h)) : 1;
+                        const effectiveScreenEdge = Math.max(item.w, item.h) * cropFactor * viewport.zoom;
+                        const linkedAssetId = item.source.kind === "asset" ? item.source.assetId : null;
+                        const isLinkedImage = linkedAssetId !== null && (!linked || linked.mediaType === "image");
+                        if (isLinkedImage && linkedAssetId && !isGif && effectiveScreenEdge >= 480) {
+                          upgradedPreviewAssetsRef.current.add(linkedAssetId);
+                        }
+                        const usePreviewForAsset = isLinkedImage && linkedAssetId !== null && (effectiveScreenEdge >= 480 || upgradedPreviewAssetsRef.current.has(linkedAssetId));
+                        const mediaKind = isAudio || item.kind === "video" || gifPlaying ? "source" : isGif ? "thumbnail" : usePreviewForAsset ? "preview" : "thumbnail";
                         const src = item.source.kind === "embedded" ? embeddedBlobs[item.source.attachmentId]?.blobUrl ?? "" : hostBridge.buildLibraryMediaUrl(mediaKind, item.source.assetId);
                         if (isAudio) {
                           const audioItem = item.kind === "audio" ? item : {
@@ -25705,17 +26793,10 @@
                               item: audioItem,
                               linkedAsset: linked,
                               locale,
-                              onDoubleClickNode: (node) => {
-                                if (node.source.kind === "asset") {
-                                  void hostBridge.invokeCommand("board.reveal-asset", {
-                                    assetId: node.source.assetId,
-                                    openViewer: true
-                                  });
-                                }
-                              },
+                              onDoubleClickNode: handleDoubleClickMedia,
                               onPointerDownNode: handleNodePointerDown,
                               onStartResize: handleStartResize,
-                              onUpdateItem: (id, patch, commit) => updateItem(id, patch, commit),
+                              onUpdateItem: handleNodeUpdateItem,
                               selected: selectedIds.has(item.id),
                               src
                             },
@@ -25730,24 +26811,18 @@
                             item,
                             linkedAsset: linked,
                             locale,
-                            onDoubleClickNode: (node) => {
-                              if (node.source.kind === "asset") {
-                                void hostBridge.invokeCommand("board.reveal-asset", {
-                                  assetId: node.source.assetId,
-                                  openViewer: true
-                                });
-                              }
-                            },
+                            onDoubleClickNode: handleDoubleClickMedia,
                             onExtractVideoFrame: handleExtractVideoFrame,
                             onGlobalResumeConsumed: markDynamicVideoResumed,
                             onPointerDownNode: handleNodePointerDown,
                             onStartResize: handleStartResize,
-                            onUpdateItem: (id, patch, commit) => updateItem(id, patch, commit),
+                            onUpdateItem: handleNodeUpdateItem,
                             registerImageEl,
                             registerVideoEl,
                             resumeAfterGlobalPause: resumeDynamicVideoIds.has(item.id),
                             selected: selectedIds.has(item.id),
-                            src
+                            src,
+                            viewportBus: viewportBusRef.current
                           },
                           item.id
                         );
@@ -26037,14 +27112,8 @@
                     canvasWidth: stageSize.width,
                     collapseTitle: translate(locale, "collapseLabel"),
                     items: visibleItems,
-                    onCollapse: () => setShowMinimap(false),
-                    onJumpToWorld: (wx, wy) => {
-                      setViewport((vp) => ({
-                        ...vp,
-                        x: stageSize.width / 2 - wx * vp.zoom,
-                        y: stageSize.height / 2 - wy * vp.zoom
-                      }));
-                    },
+                    onCollapse: handleCollapseMinimap,
+                    onJumpToWorld: handleJumpToWorld,
                     viewport
                   }
                 ) : /* @__PURE__ */ (0, import_jsx_runtime20.jsx)(
@@ -26193,7 +27262,7 @@
 
   // src/ui/main.tsx
   var import_jsx_runtime21 = __toESM(require_jsx_runtime());
-  var BoardErrorBoundary = class extends import_react16.Component {
+  var BoardErrorBoundary = class extends import_react17.Component {
     state = { hasError: false, message: "" };
     static getDerivedStateFromError(error) {
       return {
@@ -26226,7 +27295,7 @@
   };
   hostBridge.init();
   (0, import_client.createRoot)(document.getElementById("root")).render(
-    /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(import_react16.StrictMode, { children: /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(BoardErrorBoundary, { children: /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(App, {}) }) })
+    /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(import_react17.StrictMode, { children: /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(BoardErrorBoundary, { children: /* @__PURE__ */ (0, import_jsx_runtime21.jsx)(App, {}) }) })
   );
 })();
 /*! Bundled license information:
