@@ -1,7 +1,7 @@
 {
   "manifestVersion": 1,
   "id": "com.dolag.serpentboard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "name": "SerpentBoard",
   "description": "Infinite moodboard & review whiteboard (.serpboard) with Serpent asset linking, video freeze-frame, drawing, and annotations.",
   "locales": {
