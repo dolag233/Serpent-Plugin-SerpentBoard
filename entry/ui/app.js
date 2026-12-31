@@ -16486,7 +16486,7 @@
   // src/ui/canvas/large-image-cache.ts
   var BOARD_MID_MIP_MAX_EDGE = 2048;
   var BOARD_DETAIL_TILE_EDGE = 2048;
-  var BOARD_DETAIL_TILE_SKIRT = 2;
+  var BOARD_DETAIL_TILE_SKIRT = 16;
   var MAX_DETAIL_CANVAS_EDGE = 2560;
   var DETAIL_SLICE_SCREEN_CUSHION_PX = 256;
   var MAX_CACHED_PYRAMID_BYTES = 512 * 1024 * 1024;
@@ -16627,6 +16627,9 @@
       lx: flipX ? mapping.imgBoxLeft + mapping.imgBoxW - ubx : mapping.imgBoxLeft + ubx,
       ly: flipY ? mapping.imgBoxTop + mapping.imgBoxH - uby : mapping.imgBoxTop + uby
     };
+  }
+  function rasterToCardTransform(rect, width, height) {
+    return `matrix(${rect.w / width},0,0,${rect.h / height},${rect.x},${rect.y})`;
   }
   function isEligibleForLargeImagePyramid(input) {
     if (input.isGif) return false;
@@ -16824,30 +16827,18 @@
       const py0 = (c0.ly - slice.y) * scaleCanvasY;
       const px1 = (c1.lx - slice.x) * scaleCanvasX;
       const py1 = (c1.ly - slice.y) * scaleCanvasY;
-      const minX = Math.min(px0, px1);
-      const maxX = Math.max(px0, px1);
-      const minY = Math.min(py0, py1);
-      const maxY = Math.max(py0, py1);
-      if (maxX <= 0 || minX >= targetW || maxY <= 0 || minY >= targetH) {
-        continue;
-      }
-      const dw = Math.abs(px1 - px0);
-      const dh = Math.abs(py1 - py0);
-      if (dw <= 0 || dh <= 0) continue;
+      const left = Math.max(0, Math.round(Math.min(px0, px1)));
+      const right = Math.min(targetW, Math.round(Math.max(px0, px1)));
+      const top = Math.max(0, Math.round(Math.min(py0, py1)));
+      const bottom = Math.min(targetH, Math.round(Math.max(py0, py1)));
+      if (right <= left || bottom <= top) continue;
       ctx.save();
+      ctx.beginPath();
+      ctx.rect(left, top, right - left, bottom - top);
+      ctx.clip();
       ctx.translate(px0, py0);
-      ctx.scale(px1 >= px0 ? 1 : -1, py1 >= py0 ? 1 : -1);
-      ctx.drawImage(
-        tile.bitmap,
-        tile.innerX,
-        tile.innerY,
-        tile.sw,
-        tile.sh,
-        0,
-        0,
-        dw,
-        dh
-      );
+      ctx.scale((px1 - px0) / tile.sw, (py1 - py0) / tile.sh);
+      ctx.drawImage(tile.bitmap, -tile.innerX, -tile.innerY);
       ctx.restore();
       drewAny = true;
     }
@@ -20517,6 +20508,7 @@
     const secs = total % 60;
     return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
   }
+  var FULL_IMAGE = { x: 0, y: 0, w: 1, h: 1 };
   var PLAYBACK_RATES2 = [0.5, 1, 1.5, 2];
   var MediaNode = (0, import_react11.memo)(function MediaNode2({
     item,
@@ -20580,13 +20572,44 @@
       const cleanSrc = src.split(/[?#]/u, 1)[0] ?? "";
       return /\.svg$/iu.test(cleanSrc) || /^data:image\/svg\+xml/iu.test(src);
     }, [fileLabel.name, src]);
-    const crop = item.kind === "image" ? item.crop ?? { x: 0, y: 0, w: 1, h: 1 } : { x: 0, y: 0, w: 1, h: 1 };
+    const crop = item.kind === "image" && item.crop ? item.crop : FULL_IMAGE;
     const itemFlipX = item.kind === "image" ? Boolean(item.flipX) : false;
     const itemFlipY = item.kind === "image" ? Boolean(item.flipY) : false;
     const safeX = Number.isFinite(item.x) ? item.x : 0;
     const safeY = Number.isFinite(item.y) ? item.y : 0;
     const safeW = Number.isFinite(item.w) ? Math.max(40, item.w) : 300;
     const safeH = Number.isFinite(item.h) ? Math.max(40, item.h) : 200;
+    const naturalW = linkedAsset?.width || item.naturalWidth;
+    const naturalH = linkedAsset?.height || item.naturalHeight;
+    const overviewStyle = (0, import_react11.useMemo)(() => {
+      if (!naturalW || !naturalH || isSvg || isGif) {
+        return {
+          width: `${100 / Math.max(0.05, crop.w)}%`,
+          height: `${100 / Math.max(0.05, crop.h)}%`,
+          left: `${-crop.x / Math.max(0.05, crop.w) * 100}%`,
+          top: `${-crop.y / Math.max(0.05, crop.h) * 100}%`,
+          transform: `scale(${itemFlipX ? -1 : 1}, ${itemFlipY ? -1 : 1})`
+        };
+      }
+      const mapping = computeCoverCropMapping({ cardW: safeW, cardH: safeH, naturalW, naturalH, crop });
+      const { lx, ly } = sourcePointToCardLocal(0, 0, mapping, itemFlipX, itemFlipY);
+      const w = naturalW * mapping.coverScale;
+      const h = naturalH * mapping.coverScale;
+      const width = Math.ceil(w);
+      const height = Math.ceil(h);
+      return {
+        width,
+        height,
+        objectFit: "fill",
+        transformOrigin: "0 0",
+        transform: rasterToCardTransform({
+          x: lx,
+          y: ly,
+          w: itemFlipX ? -w : w,
+          h: itemFlipY ? -h : h
+        }, width, height)
+      };
+    }, [crop, isGif, isSvg, itemFlipX, itemFlipY, naturalH, naturalW, safeH, safeW]);
     const releaseRetainedCacheKey = (0, import_react11.useCallback)(() => {
       if (retainedCacheKeyRef.current) {
         boardLargeImageCache.release(retainedCacheKeyRef.current);
@@ -20801,11 +20824,6 @@
           }
           return;
         }
-        canvas.style.display = "block";
-        canvas.style.left = `${slice.x}px`;
-        canvas.style.top = `${slice.y}px`;
-        canvas.style.width = `${slice.w}px`;
-        canvas.style.height = `${slice.h}px`;
         const ok = drawSliceFromTilePyramid({
           canvas,
           pyramid,
@@ -20818,6 +20836,8 @@
           zoom: snap.viewport.zoom
         });
         if (ok) {
+          canvas.style.transform = rasterToCardTransform(slice, canvas.width, canvas.height);
+          canvas.style.display = "block";
           renderedSliceRef.current = slice;
           if (imgRef.current) {
             imgRef.current.style.visibility = "hidden";
@@ -21015,13 +21035,7 @@
                   registerImageEl(item.id, el);
                 },
                 src: staticGifSrc || displayedSrc,
-                style: {
-                  width: `${100 / Math.max(0.05, crop.w)}%`,
-                  height: `${100 / Math.max(0.05, crop.h)}%`,
-                  left: `${-crop.x / Math.max(0.05, crop.w) * 100}%`,
-                  top: `${-crop.y / Math.max(0.05, crop.h) * 100}%`,
-                  transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`
-                }
+                style: overviewStyle
               }
             ),
             !isGif && !isSvg ? /* @__PURE__ */ (0, import_jsx_runtime14.jsx)(

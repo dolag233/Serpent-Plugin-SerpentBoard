@@ -920,6 +920,9 @@ select optgroup {
 }
 .sb-media-detail-canvas {
   position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
   display: block;
   pointer-events: none;
   user-select: none;

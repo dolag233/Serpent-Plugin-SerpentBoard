@@ -5,9 +5,11 @@ import {
   BoardViewportBus,
   computeCardViewportSlice,
   computeCoverCropMapping,
+  drawSliceFromTilePyramid,
   isEligibleForLargeImagePyramid,
   isSliceStillCoveringViewport,
   sourcePointToCardLocal,
+  rasterToCardTransform,
 } from '../src/ui/canvas/large-image-cache';
 import {
   clampZoom,
@@ -215,5 +217,51 @@ describe('large-image viewport slicing and cover-crop mapping', () => {
         src: 'blob:serpent-plugin://123',
       }),
     ).toBe(false);
+  });
+});
+
+describe('detail raster compositing', () => {
+  it('keeps fractional card positions and aspect across backing sizes and mirrored mips', () => {
+    for (const zoom of [1.3, 9.35, 44.51, 64]) {
+      for (const sign of [-1, 1]) {
+        const rect = { x: 72.1567, y: 51.4219, w: sign * 101.103, h: 71.1975 };
+        const width = Math.min(2560, Math.round(Math.abs(rect.w) * zoom));
+        const height = Math.min(2560, Math.round(rect.h * zoom));
+        const matrix = rasterToCardTransform(rect, width, height);
+        const [a, , , d, x, y] = matrix.slice(7, -1).split(',').map(Number);
+        expect(x! * zoom).toBeCloseTo(rect.x * zoom, 8);
+        expect(y! * zoom).toBeCloseTo(rect.y * zoom, 8);
+        expect(a! * width / (d! * height)).toBeCloseTo(rect.w / rect.h, 8);
+      }
+    }
+  });
+
+  it.each([false, true])('uses each backing pixel once and samples across the source seam (flip %s)', (flipX) => {
+    const rect = vi.fn<(x: number, y: number, w: number, h: number) => void>();
+    const drawImage = vi.fn();
+    const ctx = {
+      clearRect: vi.fn(), save: vi.fn(), restore: vi.fn(), translate: vi.fn(), scale: vi.fn(),
+      beginPath: vi.fn(), rect, clip: vi.fn(), drawImage,
+    };
+    const canvas = { width: 0, height: 0, getContext: () => ctx } as unknown as HTMLCanvasElement;
+    const tiles = [0, 2048].map((sx) => ({
+      sx, sy: 0, sw: 2048, sh: 2048, innerX: sx ? 16 : 0, innerY: 0,
+      bitmapWidth: 2064, bitmapHeight: 2048, bitmap: {} as ImageBitmap,
+    }));
+    const slice = {
+      x: 81.125, y: 0, w: 173.65, h: 150.03, zoom: 4.97,
+      viewportX: 0, viewportY: 0, stageWidth: 800, stageHeight: 600,
+    };
+    expect(drawSliceFromTilePyramid({
+      canvas, slice, cardW: 360, cardH: 180, zoom: slice.zoom, devicePixelRatio: 1,
+      pyramid: { naturalWidth: 4096, naturalHeight: 2048, tiles, totalBytes: 0 },
+      crop: { x: 0, y: 0, w: 1, h: 1 }, flipX, flipY: true,
+    })).toBe(true);
+    const seam = Math.round((180 - slice.x) * canvas.width / slice.w);
+    expect([...rect.mock.calls].sort(([x], [other]) => x - other)).toEqual([
+      [0, 0, seam, canvas.height], [seam, 0, canvas.width - seam, canvas.height],
+    ]);
+    expect(ctx.clip).toHaveBeenCalledTimes(2);
+    expect(drawImage.mock.calls).toEqual(tiles.map(tile => [tile.bitmap, -tile.innerX, -tile.innerY]));
   });
 });

@@ -16,6 +16,9 @@ import {
   BOARD_MID_MIP_MAX_EDGE,
   boardLargeImageCache,
   computeCardViewportSlice,
+  computeCoverCropMapping,
+  sourcePointToCardLocal,
+  rasterToCardTransform,
   drawSliceFromTilePyramid,
   isSliceStillCoveringViewport,
   type BoardViewportBus,
@@ -33,6 +36,8 @@ function formatMediaTime(seconds: number): string {
   const secs = total % 60;
   return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
 }
+
+const FULL_IMAGE = { x: 0, y: 0, w: 1, h: 1 } as const;
 
 const PLAYBACK_RATES = [0.5, 1, 1.5, 2] as const;
 
@@ -135,13 +140,41 @@ export const MediaNode = memo(function MediaNode({
     return /\.svg$/iu.test(cleanSrc) || /^data:image\/svg\+xml/iu.test(src);
   }, [fileLabel.name, src]);
 
-  const crop = item.kind === 'image' ? (item.crop ?? { x: 0, y: 0, w: 1, h: 1 }) : { x: 0, y: 0, w: 1, h: 1 };
+  const crop = item.kind === 'image' && item.crop ? item.crop : FULL_IMAGE;
   const itemFlipX = item.kind === 'image' ? Boolean(item.flipX) : false;
   const itemFlipY = item.kind === 'image' ? Boolean(item.flipY) : false;
   const safeX = Number.isFinite(item.x) ? item.x : 0;
   const safeY = Number.isFinite(item.y) ? item.y : 0;
   const safeW = Number.isFinite(item.w) ? Math.max(40, item.w) : 300;
   const safeH = Number.isFinite(item.h) ? Math.max(40, item.h) : 200;
+
+  // Thumbnails and intermediate mips have rounded pixel dimensions. Fit the
+  // original aspect once, then map every raster level onto the same rectangle.
+  const naturalW = linkedAsset?.width || item.naturalWidth;
+  const naturalH = linkedAsset?.height || item.naturalHeight;
+  const overviewStyle = useMemo(() => {
+    if (!naturalW || !naturalH || isSvg || isGif) {
+      return {
+        width: `${100 / Math.max(0.05, crop.w)}%`,
+        height: `${100 / Math.max(0.05, crop.h)}%`,
+        left: `${(-crop.x / Math.max(0.05, crop.w)) * 100}%`,
+        top: `${(-crop.y / Math.max(0.05, crop.h)) * 100}%`,
+        transform: `scale(${itemFlipX ? -1 : 1}, ${itemFlipY ? -1 : 1})`,
+      };
+    }
+    const mapping = computeCoverCropMapping({ cardW: safeW, cardH: safeH, naturalW, naturalH, crop });
+    const { lx, ly } = sourcePointToCardLocal(0, 0, mapping, itemFlipX, itemFlipY);
+    const w = naturalW * mapping.coverScale;
+    const h = naturalH * mapping.coverScale;
+    const width = Math.ceil(w);
+    const height = Math.ceil(h);
+    return {
+      width, height, objectFit: 'fill' as const, transformOrigin: '0 0',
+      transform: rasterToCardTransform({
+        x: lx, y: ly, w: itemFlipX ? -w : w, h: itemFlipY ? -h : h,
+      }, width, height),
+    };
+  }, [crop, isGif, isSvg, itemFlipX, itemFlipY, naturalH, naturalW, safeH, safeW]);
 
   const releaseRetainedCacheKey = useCallback(() => {
     if (retainedCacheKeyRef.current) {
@@ -391,12 +424,6 @@ export const MediaNode = memo(function MediaNode({
         return;
       }
 
-      canvas.style.display = 'block';
-      canvas.style.left = `${slice.x}px`;
-      canvas.style.top = `${slice.y}px`;
-      canvas.style.width = `${slice.w}px`;
-      canvas.style.height = `${slice.h}px`;
-
       const ok = drawSliceFromTilePyramid({
         canvas,
         pyramid,
@@ -410,6 +437,10 @@ export const MediaNode = memo(function MediaNode({
       });
 
       if (ok) {
+        // Let the canvas keep its integer backing size. Layout would quantize
+        // fractional world coordinates before the parent applies up to 64x zoom.
+        canvas.style.transform = rasterToCardTransform(slice, canvas.width, canvas.height);
+        canvas.style.display = 'block';
         renderedSliceRef.current = slice;
         if (imgRef.current) {
           imgRef.current.style.visibility = 'hidden';
@@ -632,13 +663,7 @@ export const MediaNode = memo(function MediaNode({
                   registerImageEl(item.id, el);
                 }}
                 src={staticGifSrc || displayedSrc}
-                style={{
-                  width: `${100 / Math.max(0.05, crop.w)}%`,
-                  height: `${100 / Math.max(0.05, crop.h)}%`,
-                  left: `${(-crop.x / Math.max(0.05, crop.w)) * 100}%`,
-                  top: `${(-crop.y / Math.max(0.05, crop.h)) * 100}%`,
-                  transform: `scale(${item.flipX ? -1 : 1}, ${item.flipY ? -1 : 1})`,
-                }}
+                style={overviewStyle}
               />
               {!isGif && !isSvg ? (
                 <canvas

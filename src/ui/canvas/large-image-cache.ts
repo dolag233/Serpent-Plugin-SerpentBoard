@@ -15,10 +15,10 @@ export const BOARD_MID_MIP_MAX_EDGE = 2048;
 export const BOARD_DETAIL_TILE_EDGE = 2048;
 
 /**
- * Overlap skirt (px) around interior tile edges so bilinear filtering across
- * tile boundaries samples true neighboring source pixels with zero seams.
+ * Keep the resampling footprint inside the tile even at 1:8 downsampling.
+ * A power-of-two skirt aligns the interior mip levels with the source grid.
  */
-export const BOARD_DETAIL_TILE_SKIRT = 2;
+export const BOARD_DETAIL_TILE_SKIRT = 16;
 
 /**
  * Maximum physical backing resolution per edge for a card's viewport-clamped
@@ -284,6 +284,16 @@ export function sourcePointToCardLocal(
   };
 }
 
+/** Keep the browser layout box integral. Project its pixels into the exact
+ * card rectangle, including negative extents for mirrored overviews. */
+export function rasterToCardTransform(
+  rect: Pick<CardViewportSlice, 'x' | 'y' | 'w' | 'h'>,
+  width: number,
+  height: number,
+): string {
+  return `matrix(${rect.w / width},0,0,${rect.h / height},${rect.x},${rect.y})`;
+}
+
 export interface ImageDetailTile {
   /** Core non-overlapping source rectangle in `[0..naturalW, 0..naturalH]`. */
   readonly sx: number;
@@ -422,7 +432,7 @@ async function buildMidMipBlobUrl(
 
 /**
  * Slices an ALREADY-decoded monolithic `ImageBitmap` (or fallback `HTMLImageElement`)
- * into `2048×2048` (+ 2px overlap skirt) `ImageBitmap` tiles.
+ * into `2048×2048` (+ overlap skirt) `ImageBitmap` tiles.
  * Decoding into a single `ImageBitmap` first is critical: calling
  * `createImageBitmap(htmlImg, sx, sy, sw, sh)` 30 times on a 90+ MP `HTMLImageElement`
  * forces Blink to re-run PNG/JPEG decompression on every batch because 360+ MB exceeds
@@ -598,33 +608,22 @@ export function drawSliceFromTilePyramid(input: {
     const px1 = (c1.lx - slice.x) * scaleCanvasX;
     const py1 = (c1.ly - slice.y) * scaleCanvasY;
 
-    const minX = Math.min(px0, px1);
-    const maxX = Math.max(px0, px1);
-    const minY = Math.min(py0, py1);
-    const maxY = Math.max(py0, py1);
-
-    if (maxX <= 0 || minX >= targetW || maxY <= 0 || minY >= targetH) {
-      continue;
-    }
-
-    const dw = Math.abs(px1 - px0);
-    const dh = Math.abs(py1 - py0);
-    if (dw <= 0 || dh <= 0) continue;
+    // Assign each backing pixel to exactly one tile, including for flipped or
+    // translucent images. Only the clip is snapped. The continuous source
+    // transform and the entire skirt must survive for filtering at the join.
+    const left = Math.max(0, Math.round(Math.min(px0, px1)));
+    const right = Math.min(targetW, Math.round(Math.max(px0, px1)));
+    const top = Math.max(0, Math.round(Math.min(py0, py1)));
+    const bottom = Math.min(targetH, Math.round(Math.max(py0, py1)));
+    if (right <= left || bottom <= top) continue;
 
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, right - left, bottom - top);
+    ctx.clip();
     ctx.translate(px0, py0);
-    ctx.scale(px1 >= px0 ? 1 : -1, py1 >= py0 ? 1 : -1);
-    ctx.drawImage(
-      tile.bitmap,
-      tile.innerX,
-      tile.innerY,
-      tile.sw,
-      tile.sh,
-      0,
-      0,
-      dw,
-      dh,
-    );
+    ctx.scale((px1 - px0) / tile.sw, (py1 - py0) / tile.sh);
+    ctx.drawImage(tile.bitmap, -tile.innerX, -tile.innerY);
     ctx.restore();
     drewAny = true;
   }
