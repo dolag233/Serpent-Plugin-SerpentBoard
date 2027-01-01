@@ -1,6 +1,6 @@
 {
   "name": "serpent-plugin-serpentboard",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "Infinite moodboard, reference canvas, and review annotation plugin (.serpboard) for Serpent.",
   "license": "MIT",
